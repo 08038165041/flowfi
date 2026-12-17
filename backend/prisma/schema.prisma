@@ -153,4 +153,34 @@ model IndexerContractConfig {
 // Snapshot contract (issue #228): the highest non-reverted ledgerSequence is the
 // single indexed checkpoint that ledger-co
 
-/* … truncated 5272 chars — edit only what you need near the top … */
+// AccountingExportEvidence model - append-only approval evidence bundle bound
+// to a finalized accounting export run (issue #430).
+//
+// Each row captures the immutable record of who reviewed a finalized export,
+// which validations passed, and which exceptions were accepted. Rows are
+// append-only: the application layer must never update or delete them, and
+// `runId` + `sequence` is unique so evidence entries are ordered and cannot be
+// silently rewritten. Signing secrets are never persisted here; only public
+// reviewer identities and non-secret digests are stored.
+model AccountingExportEvidence {
+  id              String   @id @default(uuid())
+  runId           String   // Export run ID the evidence is bound to
+  sequence        Int      // Monotonic ordering within a run (append-only)
+  kind            String   // "APPROVAL" | "VALIDATION" | "EXCEPTION" | "BUNDLE"
+  reviewerId      String?  // Public reviewer identity (never a signing secret)
+  reviewerRole    String?  // Required role satisfied by this approval
+  validationKey   String?  // Identifier of the validation that ran
+  validationPassed Boolean? // Result of the validation
+  blocking        Boolean  @default(false) // Whether a failure blocks finalization
+  exceptionCode   String?  // Accepted exception identifier, if any
+  mappingVersion  String?  // Mapping version bound to the export run
+  schemaVersion   String?  // Schema version bound to the export run
+  checkpoint      String?  // Ledger checkpoint bound to the export run
+  payloadDigest   String?  // Non-secret digest of the released artifact
+  createdAt       DateTime @default(now())
+
+  @@unique([runId, sequence])
+  @@index([runId])
+  @@index([kind])
+  @@index([createdAt])
+}
