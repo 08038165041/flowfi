@@ -51,3 +51,15 @@ export {
 } from './retry.js';
 export type { PollRetryOptions } from './retry.js';
 export * from './stream-store.js';
+export {
+  DEFAULT_RESOURCE_BUDGET_LIMITS,
+  evaluateTransactionResourceBudget,
+  assertTransactionResourceBudget,
+  ResourceBudgetExceededError,
+} from './resource-budget.js';
+export type {
+  TransactionResourceUsage,
+  ResourceBudgetLimits,
+  ResourceBudgetFinding,
+  ResourceBudgetEvaluation,
+} from './resource-budget.js';
