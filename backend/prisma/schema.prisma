@@ -170,47 +170,55 @@ model IndexerContractConfig {
 // Each profile declares an explicit allowlist of statement fields. Redaction is
 // allowlist-based: any field not listed is omitted from the export. Fields
 // required for balance or chain verification (e.g. amounts in exact base units,
-// token addresses, stream IDs, ledger provenance) are marked `required` and
-// MUST NOT be removed by a profile; the serializer rejects profiles that omit
-// them. Unknown profile IDs/versions are rejected at export time.
-model ExportProfile {
-  id          String   @id @default(uuid())
-  profileId   String   // Stable profile identifier, e.g. "partner" | "support" | "analytics"
-  version     Int      // Profile version; (profileId, version) is the identity
-  description String?
-  fields      Json     // Explicit allowlist: [{ field: string, required: boolean }]
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+// token addresses, stream IDs, ledger provenance) are marked `required`
 
-  batches     ExportBatch[]
+// TreasuryVarianceReport model - period-over-period variance explanation for
+// treasury reports (issue #429).
+//
+// A report compares two explicit ledger checkpoints (`fromLedger` -> `toLedger`)
+// rather than subtracting dashboard totals, so every movement is reproducible
+// from the ledger. Deltas are decomposed by lifecycle event and asset, with
+// amounts kept in exact base units (strings, i128) until a documented
+// display/export boundary. Late/reverted event corrections are recorded as a
+// separate variance category so they never silently fold into normal movement.
+// Each material delta carries stable references to the events behind it.
+model TreasuryVarianceReport {
+  id                String   @id @default(uuid())
+  fromLedger        Int      // Inclusive starting ledger checkpoint
+  fromCursor        String?  // Paging token at the starting checkpoint
+  toLedger          Int      // Inclusive ending ledger checkpoint
+  toCursor          String?  // Paging token at the ending checkpoint
+  totalDelta        String   // Exact total change in base units (i128)
+  materialThreshold String   @default("0") // Minimum |delta| to be considered material (base units)
+  createdAt         DateTime @default(now())
 
-  @@unique([profileId, version])
-  @@index([profileId])
-}
+  // Relations
+  entries           TreasuryVarianceEntry[]
 
-// ExportBatch model - records the profile identity used for every financial
-// statement export batch (issue #428). Amounts are stored as exact base-unit
-// strings; no display formatting is applied at persistence time.
-model ExportBatch {
-  id          String   @id @default(uuid())
-  profileId   String   // Profile identifier recorded on the batch
-  profileVersion Int   // Profile version recorded on the batch
-  profileRef  String?  // FK to ExportProfile.id when the profile is registered
-  payload     Json     // Redacted statement payload (allowlisted fields only)
-  createdAt   DateTime @default(now())
-
-  profile     ExportProfile? @relation(fields: [profileRef], references: [id])
-
-  @@index([profileId, profileVersion])
+  @@index([fromLedger, toLedger])
   @@index([createdAt])
 }
 
-// LedgerCheckpoint model - durable proof of the exact ledger sequence, hash
-// signature, and event count the indexer ingested. Written on every ingestion
-// cycle so the worker can (a) prove the canonical chain still contains what it
-// indexed and (b) roll back deterministically when a fork replaces it.
+// TreasuryVarianceEntry model - one decomposed delta within a variance report.
 //
-// Snapshot contract (issue #228): the highest non-reverted ledgerSequence is the
-// single indexed checkpoint that ledger-co
+// `category` is the lifecycle event class (e.g. STREAM_CREATED, WITHDRAWAL,
+// REFUND, FEE_CHANGE, INDEXING_CORRECTION) or the dedicated LATE_REVERTED
+// category for late/reverted event corrections. `asset` is the token contract
+// address. `delta` is the exact signed change in base units (i128 as string).
+// `eventRefs` holds stable references (event IDs / ledger+cursor) to the events
+// behind a material delta so the movement can be traced and reproduced.
+model TreasuryVarianceEntry {
+  id          String   @id @default(uuid())
+  reportId    String
+  category    String   // Lifecycle event class or LATE_REVERTED
+  asset       String   // Token contract address
+  delta       String   // Exact signed delta in base units (i128)
+  isMaterial  Boolean  @default(false)
+  eventRefs   String[] // Stable references to the events behind this delta
+  createdAt   DateTime @default(now())
 
-/* … truncated 5272 chars — edit only what you need near the top … */
+  report      TreasuryVarianceReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
+
+  @@index([reportId])
+  @@index([reportId, category, asset])
+}
