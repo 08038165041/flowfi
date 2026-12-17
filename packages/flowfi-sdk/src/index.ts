@@ -51,3 +51,11 @@ export {
 } from './retry.js';
 export type { PollRetryOptions } from './retry.js';
 export * from './stream-store.js';
+export { evaluateOperationRetry, executeWithOperationRetry } from './operation-retry.js';
+export type {
+  RetryTransportKind,
+  RetryOperationKind,
+  OperationRetryContext,
+  OperationRetryDecision,
+  OperationRetryOptions,
+} from './operation-retry.js';
