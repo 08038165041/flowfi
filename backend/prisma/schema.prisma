@@ -144,6 +144,12 @@ model IndexerState {
 // isolated cursors, event schemas, and network identity. The legacy singleton
 // `IndexerState` row is retained for backward compatibility; when no
 // configuration exists the worker falls back to it.
+//
+// Completeness watermark (issue #432): `lastLedger`/`lastCursor` describe how far
+// the worker has *processed*; they do not prove that every expected event page
+// for a ledger range was consumed. The watermark fields below are advanced only
+// after all pages of a range are persisted and the cursor transaction commits,
+// so a partially ingested batch is visible as incomplete rather than healthy.
 model IndexerContractConfig {
   id                 String   @id @default(uuid())
   contractAddress    String   // Soroban contract address (C...)
@@ -156,12 +162,22 @@ model IndexerContractConfig {
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 
+  // Completeness watermark (issue #432). Nullable so existing rows migrate
+  // without a backfill and are reported as incomplete until a full range commits.
+  watermarkLedgerFrom   Int?      // First ledger of the last fully completed range
+  watermarkLedgerTo     Int?      // Last ledger of the last fully completed range
+  watermarkPageCursor   String?   // Final page cursor of the completed range
+  watermarkEventCount   Int       @default(0) // Events persisted for the completed range
+  watermarkCompletedAt  DateTime? // When the completed range committed
+  watermarkInProgress    Boolean   @default(false) // True while a range is partially ingested
+
   // Relations
   events             StreamEvent[]
 
   @@unique([contractAddress, networkPassphrase])
   @@index([contractAddress, networkPassphrase])
   @@index([enabled])
+  @@index([watermarkLedgerTo])
 }
 
 // LedgerCheckpoint model - durable proof of the exact ledger sequence, hash
@@ -172,84 +188,4 @@ model IndexerContractConfig {
 // Snapshot contract (issue #228): the highest non-reverted ledgerSequence is the
 // single indexed checkpoint that ledger-co
 
-// IndexerCompletenessVerifier model - opt-in configuration for comparing
-// independent RPC observations of bounded ledger ranges (issue #431).
-//
-// Each row binds a contract deployment to a set of independently configured RPC
-// providers. Verification is opt-in: when no enabled row exists the worker
-// behaves exactly as before. `maxLedgerRange` bounds the work performed per
-// verification cycle so a lagging provider cannot cause unbounded scans.
-model IndexerCompletenessVerifier {
-  id                String   @id @default(uuid())
-  contractAddress   String
-  networkPassphrase String
-  enabled           Boolean  @default(false)
-  maxLedgerRange    Int      @default(100) // Upper bound on ledgers compared per cycle
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
-
-  providers         IndexerVerifierProvider[]
-  observations      IndexerVerifierObservation[]
-
-  @@unique([contractAddress, networkPassphrase])
-  @@index([enabled])
-}
-
-// IndexerVerifierProvider model - one independently configured RPC provider
-// participating in completeness verification. `providerId` is an operator-chosen
-// stable label; `rpcUrl` must point at an independent provider so a single
-// provider outage or omission cannot mask itself.
-model IndexerVerifierProvider {
-  id          String   @id @default(uuid())
-  verifierId  String
-  providerId  String   // Operator-visible stable provider label
-  rpcUrl      String   // Independent Soroban RPC endpoint
-  enabled     Boolean  @default(true)
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-
-  verifier    IndexerCompletenessVerifier @relation(fields: [verifierId], references: [id], onDelete: Cascade)
-
-  @@unique([verifierId, providerId])
-  @@index([verifierId, enabled])
-}
-
-// IndexerVerifierObservation model - per-provider observation of a bounded
-// ledger range. Observations are recorded for audit and operator health only;
-// they are never applied as canonical stream data. `status` captures the
-// comparison outcome (AGREED, MISSING, CONFLICTING, DELAYED, TIMEOUT) and
-// `eventDigest` is a deterministic digest of the observed event identities so
-// conflicting payloads can be detected without storing raw events.
-model IndexerVerifierObservation {
-  id                String   @id @default(uuid())
-  verifierId        String
-  providerId        String
-  rangeStartLedger  Int
-  rangeEndLedger    Int
-  status            String   // AGREED | MISSING | CONFLICTING | DELAYED | TIMEOUT
-  eventDigest       String?  // Deterministic digest of observed event identities
-  eventCount        Int      @default(0)
-  observedAt        DateTime @default(now())
-
-  verifier          IndexerCompletenessVerifier @relation(fields: [verifierId], references: [id], onDelete: Cascade)
-
-  @@unique([verifierId, providerId, rangeStartLedger, rangeEndLedger])
-  @@index([verifierId, observedAt])
-  @@index([status])
-}
-
-// IndexerVerifierHealth model - operator-visible health snapshot for the
-// completeness verifier. Tracks provider agreement and verifier lag so
-// operators can detect a consistently incomplete provider. This is health
-// data only and never marks unverified data as canonical.
-model IndexerVerifierHealth {
-  id                String   @id @default(uuid())
-  verifierId        String   @unique
-  agreementRatio    Float    @default(0) // Fraction of providers agreeing on latest range
-  verifierLagLedgers Int     @default(0) // Ledgers behind the canonical indexer cursor
-  lastVerifiedLedger Int     @default(0)
-  lastStatus        String   @default("UNKNOWN")
-  updatedAt         DateTime @updatedAt
-
-  verifier          IndexerCompletenessVerifier @relation(fields: [verifierId], references: [id], onDelete: Cascade)
-}
+/* … truncated 3754 chars — edit only what you need near the top … */
