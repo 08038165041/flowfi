@@ -51,3 +51,10 @@ export {
 } from './retry.js';
 export type { PollRetryOptions } from './retry.js';
 export * from './stream-store.js';
+export { createBoundCursor, validateBoundCursor, assertBoundCursor } from './cursor-binding.js';
+export type {
+  BoundEventCursor,
+  CursorBindingExpectation,
+  CursorValidationCode,
+  CursorValidationResult,
+} from './cursor-binding.js';
