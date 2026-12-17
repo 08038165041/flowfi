@@ -51,3 +51,10 @@ export {
 } from './retry.js';
 export type { PollRetryOptions } from './retry.js';
 export * from './stream-store.js';
+export { DryRunClient, DryRunSubmissionForbiddenError } from './dry-run.js';
+export type {
+  DryRunOperation,
+  DryRunSimulationEstimate,
+  DryRunSimulator,
+  DryRunResult,
+} from './dry-run.js';
