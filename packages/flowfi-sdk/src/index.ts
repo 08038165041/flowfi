@@ -51,3 +51,5 @@ export {
 } from './retry.js';
 export type { PollRetryOptions } from './retry.js';
 export * from './stream-store.js';
+export { paginateAsync, collectPaginated, CursorCycleError } from './pagination.js';
+export type { PaginatedPage, PageFetcher, PaginateOptions } from './pagination.js';
