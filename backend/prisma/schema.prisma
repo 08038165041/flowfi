@@ -173,26 +173,50 @@ model IndexerContractConfig {
 //   * `maxLedgerRange` bounds how many ledgers the job may traverse.
 //   * `maxRequestsPerSecond` bounds the request rate issued to the RPC.
 //
-// Provider response provenance (issue #436): every committed ledger range
-// records which RPC provider supplied the page, the exact request range and
-// page token, a stable digest of the response payload, and the observed ledger
-// tip at the time of the response. This ties committed data to its source
-// without altering event identity. Credential-bearing endpoint parameters and
-// secrets are never persisted here; only a redacted provider identifier is
-// stored.
-model IndexerRangeProvenance {
-  id                String   @id @default(uuid())
-  networkPassphrase String   // Network identity the range belongs to
-  contractAddress   String?  // Contract scope, when the range is contract-specific
-  providerId        String   // Redacted provider identifier (no secrets/credentials)
-  requestStartLedger Int     // Inclusive start ledger of the requested range
-  requestEndLedger  Int      // Inclusive end ledger of the requested range
-  pageToken         String?  // Paging token used for the request, if any
-  responseDigest    String   // Stable digest of the response payload
-  observedLedgerTip Int      // Ledger tip observed when the response was received
-  committedAt       DateTime @default(now())
+// IndexerEventConflict model - quarantines conflicting duplicate event payloads
+// for review (issue #437).
+//
+// A duplicate event identity (contract + network + ledger + tx + event index)
+// whose canonical payload digest differs from the already-persisted event is a
+// data-integrity conflict, not a harmless replay. Rather than letting whichever
+// write wins silently overwrite evidence, the mismatch is quarantined here with
+// BOTH provenance records preserved:
+//   * `existingDigest` / `existingPayload` capture the canonical event already
+//     persisted (the incumbent).
+//   * `incomingDigest` / `incomingPayload` capture the conflicting duplicate.
+//   * `existingProvenance` / `incomingProvenance` retain exact chain provenance
+//     (provider, ledger, tx hash, event index, paging token) for each side.
+//   * `status` tracks the audited resolution path: PENDING -> RESOLVED_*.
+//     Resolution never deletes the conflicting evidence; it records who decided,
+//     when, and why, and which side was accepted as canonical.
+//   * `affectedRangeStart` / `affectedRangeEnd` bound the ledger range whose
+//     dependent financial projection must be halted until resolution.
+model IndexerEventConflict {
+  id                   String   @id @default(uuid())
+  eventIdentity        String   // Canonical event identity key (contract:network:ledger:tx:index)
+  contractAddress      String
+  networkPassphrase    String
+  ledger               Int
+  txHash               String
+  eventIndex           Int
+  existingDigest       String   // Canonical payload digest of the persisted event
+  incomingDigest       String   // Canonical payload digest of the conflicting duplicate
+  existingPayload      String   // Raw decoded payload of the incumbent event
+  incomingPayload      String   // Raw decoded payload of the conflicting duplicate
+  existingProvenance   String   // JSON provenance record for the incumbent event
+  incomingProvenance   String   // JSON provenance record for the conflicting duplicate
+  affectedRangeStart   Int      // Inclusive ledger where dependent projection must stop
+  affectedRangeEnd     Int      // Inclusive ledger where dependent projection must stop
+  status               String   @default("PENDING") // PENDING | RESOLVED_KEEP_EXISTING | RESOLVED_ACCEPT_INCOMING
+  resolvedBy           String?  // Actor who resolved the conflict (audit trail)
+  resolutionNote       String?  // Rationale recorded with the resolution
+  resolvedAt           DateTime?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
 
-  @@index([networkPassphrase, requestStartLedger, requestEndLedger])
-  @@index([providerId])
-  @@index([committedAt])
+  @@unique([eventIdentity, incomingDigest])
+  @@index([status])
+  @@index([contractAddress, networkPassphrase])
+  @@index([affectedRangeStart, affectedRangeEnd])
+  @@index([ledger])
 }
