@@ -164,6 +164,43 @@ model IndexerContractConfig {
   @@index([enabled])
 }
 
+// CashFlowForecast model - persisted provenance for a cash-flow projection (issue #424).
+//
+// A forecast is a model output, never an on-chain balance. Each row records the
+// ledger checkpoint the projection was computed from (`asOfLedger`, `asOfTime`),
+// the assumptions that produced it (rate, schedule, pause, asset metadata), and
+// bounded uncertainty scenarios. All monetary values are stored as exact base-unit
+// strings (i128) so no precision is lost before the display/export boundary.
+// `realizedAmount` is the settled on-chain portion; `forecastAmount` is the
+// projected portion. They are kept separate so a forecast can never be mistaken
+// for realized funds.
+model CashFlowForecast {
+  id                String   @id @default(uuid())
+  streamId          BigInt?  // Nullable: portfolio-level forecasts span multiple streams
+  scope             String   @default("STREAM") // "STREAM" | "PORTFOLIO"
+  asOfLedger        Int      // Ledger checkpoint the projection was computed from
+  asOfTime          BigInt   // Unix timestamp of the checkpoint
+  assetCode         String   // Asset metadata assumption (e.g. "USDC")
+  assetIssuer       String?  // Asset issuer metadata assumption, when applicable
+  assetDecimals     Int      @default(7) // Base-unit decimals used for display/export
+  ratePerSecond     String   // Rate assumption as exact base-unit string (i128)
+  scheduleKind      String   @default("LINEAR") // "LINEAR" | "RECURRING" | "EXPIRING"
+  scheduleEndTime   BigInt?  // Assumed schedule end, when bounded
+  isPaused          Boolean  @default(false) // Pause assumption at the checkpoint
+  pausedDuration    Int      @default(0) // Assumed accumulated pause duration in seconds
+  realizedAmount    String   @default("0") // Settled on-chain amount (exact base units)
+  forecastAmount    String   @default("0") // Projected amount (exact base units)
+  lowAmount         String   @default("0") // Lower bound of the uncertainty band (exact base units)
+  highAmount        String   @default("0") // Upper bound of the uncertainty band (exact base units)
+  assumptions       Json?    // Full assumption metadata snapshot for audit/export
+  createdAt         DateTime @default(now())
+
+  @@index([streamId])
+  @@index([scope])
+  @@index([asOfLedger])
+  @@index([createdAt])
+}
+
 // AccountingExportLine model - one persisted accounting export line keyed by the
 // immutable source event and the export schema version that produced it (issue #421).
 //
@@ -171,56 +208,4 @@ model IndexerContractConfig {
 //   * `(sourceEventId, exportSchemaVersion)` is the immutable identity of a line, so
 //     replaying a failed line never creates a duplicate for an already-accepted event
 //     and deterministic IDs are preserved across attempts.
-//   * `status` tracks whether the line is unresolved (FAILED/PENDING) or finalized
-//     (EXPORTED/ACKNOWLEDGED). Only unresolved lines are eligible for replay; finalized
-//     siblings in the same batch are left untouched.
-//   * `amountBaseUnits` keeps ledger amounts in exact base units (string i128) until a
-//     documented display/export boundary; a client submission is never treated as
-//     on-chain settlement.
-//   * `replayAttempts` records each replay attempt, its result, and the operator
-//     correlation ID for audit.
-model AccountingExportLine {
-  id                  String   @id @default(uuid())
-  batchId             String   // Export batch this line belongs to
-  sourceEventId       String   // Immutable source event identifier
-  exportSchemaVersion Int      @default(1) // Export schema version that produced this line
-  amountBaseUnits     String   // Exact ledger amount in base units (i128 as string)
-  status              String   @default("PENDING") // PENDING | FAILED | EXPORTED | ACKNOWLEDGED
-  failureReason       String?
-  replayAttempts      AccountingExportReplayAttempt[]
-  createdAt           DateTime @default(now())
-  updatedAt           DateTime @updatedAt
-
-  @@unique([sourceEventId, exportSchemaVersion])
-  @@index([batchId])
-  @@index([status])
-}
-
-// AccountingExportReplayAttempt model - audit record for each selective replay of a
-// failed accounting export line (issue #421). Captures the attempt number, the
-// outcome, and the operator correlation ID so replays are traceable end to end.
-model AccountingExportReplayAttempt {
-  id                    String   @id @default(uuid())
-  lineId                String
-  attempt               Int      // Monotonic attempt number for this line
-  result                String   // SUCCEEDED | FAILED | SKIPPED
-  operatorCorrelationId String   // Operator-supplied correlation ID for the replay
-  detail                String?
-  createdAt             DateTime @default(now())
-
-  line                  AccountingExportLine @relation(fields: [lineId], references: [id], onDelete: Cascade)
-
-  @@unique([lineId, attempt])
-  @@index([lineId])
-  @@index([operatorCorrelationId])
-}
-
-// LedgerCheckpoint model - durable proof of the exact ledger sequence, hash
-// signature, and event count the indexer ingested. Written on every ingestion
-// cycle so the worker can (a) prove the canonical chain still contains what it
-// indexed and (b) roll back deterministically when a fork replaces it.
-//
-// Snapshot contract (issue #228): the highest non-reverted ledgerSequence is the
-// single indexed checkpoint that ledger-co
-
-/* … truncated 5272 chars — edit only what you need near the top … */
+/
