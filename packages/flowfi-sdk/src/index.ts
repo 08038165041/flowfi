@@ -51,3 +51,21 @@ export {
 } from './retry.js';
 export type { PollRetryOptions } from './retry.js';
 export * from './stream-store.js';
+export {
+  STROOPS_PER_UNIT,
+  parseDecimalToStroops,
+  formatStroopsToDecimal,
+  addStroops,
+  subStroops,
+  createNativeAsset,
+  createIssuedAsset,
+  createContractAsset,
+  canonicalAssetKey,
+} from './primitives.js';
+export type {
+  StroopAmount,
+  NativeAssetIdentity,
+  IssuedAssetIdentity,
+  ContractAssetIdentity,
+  AssetIdentity,
+} from './primitives.js';
