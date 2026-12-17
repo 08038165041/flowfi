@@ -51,3 +51,9 @@ export {
 } from './retry.js';
 export type { PollRetryOptions } from './retry.js';
 export * from './stream-store.js';
+export { FlowFiTransportError, classifyTransportError } from './transport-errors.js';
+export type {
+  TransportErrorCode,
+  TransportRuntime,
+  FlowFiTransportErrorOptions,
+} from './transport-errors.js';
