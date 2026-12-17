@@ -57,6 +57,7 @@ model Stream {
   recipientUser     User      @relation("ReceivedStreams", fields: [recipient], references: [publicKey])
   events            StreamEvent[]
   releasePolicy     StreamReleasePolicy?
+  reconstructionAudits StreamReconstructionAudit[]
 
   @@unique([scheduleId, scheduleIndex])
   @@index([sender])
@@ -164,6 +165,42 @@ model IndexerContractConfig {
   @@index([enabled])
 }
 
+// StreamReconstructionAudit model - deterministic event-to-state reconstruction
+// audit for a single stream at a pinned checkpoint (issue #434).
+//
+// Each row records one audit run: the pinned checkpoint (ledger + event cursor),
+// the ordered canonical `StreamEvent` rows that were replayed, the reconstructed
+// projection, and the field-level differences against the persisted `Stream`
+// row. Audits are read-only by default; `repairApplied` is only set when an
+// explicit audited repair action was performed, and `repairActor` records who
+// authorized it. `isCanonical` is false whenever the replay was bounded or
+// partial so a best-effort result is never presented as canonical.
+model StreamReconstructionAudit {
+  id                 String   @id @default(uuid())
+  streamId           BigInt
+  checkpointLedger   Int      // Pinned ledger the reconstruction was evaluated at
+  checkpointCursor   String?  // Pinned event paging token (inclusive upper bound)
+  eventCount         Int      @default(0) // Number of canonical events replayed
+  firstEventId       String?  // Provenance: first replayed StreamEvent id
+  lastEventId        String?  // Provenance: last replayed StreamEvent id
+  reconstructedState Json     // Reconstructed projection fields
+  persistedState     Json     // Persisted Stream projection fields at audit time
+  differences        Json     // Field-level differences, ordered by first divergence
+  firstDivergence    String?  // Name of the first diverging field, if any
+  isCanonical        Boolean  @default(true) // False when replay was bounded/partial
+  truncated          Boolean  @default(false) // True when the event bound was hit
+  repairApplied      Boolean  @default(false) // True only after an explicit audited repair
+  repairActor        String?  // Identity that authorized the repair action
+  repairedAt         DateTime?
+  createdAt          DateTime @default(now())
+
+  stream             Stream   @relation(fields: [streamId], references: [streamId], onDelete: Cascade)
+
+  @@index([streamId, createdAt])
+  @@index([checkpointLedger])
+  @@index([repairApplied])
+}
+
 // ExportProfile model - named, versioned privacy-aware redaction profile for
 // financial statement exports (issue #428).
 //
@@ -171,54 +208,3 @@ model IndexerContractConfig {
 // allowlist-based: any field not listed is omitted from the export. Fields
 // required for balance or chain verification (e.g. amounts in exact base units,
 // token addresses, stream IDs, ledger provenance) are marked `required`
-
-// TreasuryVarianceReport model - period-over-period variance explanation for
-// treasury reports (issue #429).
-//
-// A report compares two explicit ledger checkpoints (`fromLedger` -> `toLedger`)
-// rather than subtracting dashboard totals, so every movement is reproducible
-// from the ledger. Deltas are decomposed by lifecycle event and asset, with
-// amounts kept in exact base units (strings, i128) until a documented
-// display/export boundary. Late/reverted event corrections are recorded as a
-// separate variance category so they never silently fold into normal movement.
-// Each material delta carries stable references to the events behind it.
-model TreasuryVarianceReport {
-  id                String   @id @default(uuid())
-  fromLedger        Int      // Inclusive starting ledger checkpoint
-  fromCursor        String?  // Paging token at the starting checkpoint
-  toLedger          Int      // Inclusive ending ledger checkpoint
-  toCursor          String?  // Paging token at the ending checkpoint
-  totalDelta        String   // Exact total change in base units (i128)
-  materialThreshold String   @default("0") // Minimum |delta| to be considered material (base units)
-  createdAt         DateTime @default(now())
-
-  // Relations
-  entries           TreasuryVarianceEntry[]
-
-  @@index([fromLedger, toLedger])
-  @@index([createdAt])
-}
-
-// TreasuryVarianceEntry model - one decomposed delta within a variance report.
-//
-// `category` is the lifecycle event class (e.g. STREAM_CREATED, WITHDRAWAL,
-// REFUND, FEE_CHANGE, INDEXING_CORRECTION) or the dedicated LATE_REVERTED
-// category for late/reverted event corrections. `asset` is the token contract
-// address. `delta` is the exact signed change in base units (i128 as string).
-// `eventRefs` holds stable references (event IDs / ledger+cursor) to the events
-// behind a material delta so the movement can be traced and reproduced.
-model TreasuryVarianceEntry {
-  id          String   @id @default(uuid())
-  reportId    String
-  category    String   // Lifecycle event class or LATE_REVERTED
-  asset       String   // Token contract address
-  delta       String   // Exact signed delta in base units (i128)
-  isMaterial  Boolean  @default(false)
-  eventRefs   String[] // Stable references to the events behind this delta
-  createdAt   DateTime @default(now())
-
-  report      TreasuryVarianceReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
-
-  @@index([reportId])
-  @@index([reportId, category, asset])
-}
