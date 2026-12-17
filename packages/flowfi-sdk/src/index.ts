@@ -51,3 +51,10 @@ export {
 } from './retry.js';
 export type { PollRetryOptions } from './retry.js';
 export * from './stream-store.js';
+export { REDACTED_VALUE, redactSensitiveData, withRequestTelemetry } from './telemetry.js';
+export type {
+  TelemetryRequestContext,
+  TelemetrySuccessEvent,
+  TelemetryErrorEvent,
+  RequestTelemetryHooks,
+} from './telemetry.js';
