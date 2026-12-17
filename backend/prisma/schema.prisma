@@ -172,47 +172,27 @@ model IndexerContractConfig {
 // quota or database capacity:
 //   * `maxLedgerRange` bounds how many ledgers the job may traverse.
 //   * `maxRequestsPerSecond` bounds the request rate issued to the RPC.
-//   * `maxElapsedSeconds` bounds wall-clock runtime.
 //
-// Cancellation is persisted (`cancelRequestedAt`) and honored between safe page
-// boundaries so committed progress is never lost. `status` distinguishes a
-// completed replay from one that stopped early due to a budget or cancellation;
-// partial results are never presented as canonical. The report fields
-// (`consumedLedgers`, `consumedRequests`, `consumedElapsedSeconds`, `finalCursor`)
-// record the actual budget consumed and the final cursor reached.
-model IndexerReplayJob {
-  id                    String    @id @default(uuid())
-  networkPassphrase     String    // Stellar network passphrase identifying the network
-  contractAddress       String?   // Optional contract scope for the replay
-  fromLedger            Int       // Inclusive start ledger of the replay range
-  toLedger              Int       // Inclusive end ledger of the replay range
-  maxLedgerRange        Int       // Budget: max ledgers traversed
-  maxRequestsPerSecond  Int       // Budget: max RPC requests per second
-  maxElapsedSeconds     Int       // Budget: max wall-clock runtime in seconds
-  status                String    @default("PENDING") // PENDING | RUNNING | COMPLETED | CANCELLED | BUDGET_EXHAUSTED | FAILED
-  cancelRequestedAt     DateTime? // Set by operator cancellation; honored at page boundaries
-  consumedLedgers       Int       @default(0) // Actual ledgers consumed
-  consumedRequests      Int       @default(0) // Actual RPC requests consumed
-  consumedElapsedSeconds Int      @default(0) // Actual elapsed seconds consumed
-  finalCursor           String?   // Final cursor reached (safe page boundary)
-  lastCommittedLedger   Int       @default(0) // Last ledger durably committed
-  lastCommittedCursor   String?   // Last cursor durably committed
-  startedAt             DateTime?
-  finishedAt            DateTime?
-  createdAt             DateTime  @default(now())
-  updatedAt             DateTime  @updatedAt
+// Provider response provenance (issue #436): every committed ledger range
+// records which RPC provider supplied the page, the exact request range and
+// page token, a stable digest of the response payload, and the observed ledger
+// tip at the time of the response. This ties committed data to its source
+// without altering event identity. Credential-bearing endpoint parameters and
+// secrets are never persisted here; only a redacted provider identifier is
+// stored.
+model IndexerRangeProvenance {
+  id                String   @id @default(uuid())
+  networkPassphrase String   // Network identity the range belongs to
+  contractAddress   String?  // Contract scope, when the range is contract-specific
+  providerId        String   // Redacted provider identifier (no secrets/credentials)
+  requestStartLedger Int     // Inclusive start ledger of the requested range
+  requestEndLedger  Int      // Inclusive end ledger of the requested range
+  pageToken         String?  // Paging token used for the request, if any
+  responseDigest    String   // Stable digest of the response payload
+  observedLedgerTip Int      // Ledger tip observed when the response was received
+  committedAt       DateTime @default(now())
 
-  @@index([networkPassphrase, status])
-  @@index([networkPassphrase, createdAt])
-  @@index([status])
+  @@index([networkPassphrase, requestStartLedger, requestEndLedger])
+  @@index([providerId])
+  @@index([committedAt])
 }
-
-// LedgerCheckpoint model - durable proof of the exact ledger sequence, hash
-// signature, and event count the indexer ingested. Written on every ingestion
-// cycle so the worker can (a) prove the canonical chain still contains what it
-// indexed and (b) roll back deterministically when a fork replaces it.
-//
-// Snapshot contract (issue #228): the highest non-reverted ledgerSequence is the
-// single indexed checkpoint that ledger-co
-
-/* … truncated 5272 chars — edit only what you need near the top … */
