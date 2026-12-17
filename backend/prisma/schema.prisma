@@ -96,6 +96,52 @@ model RemittanceReference {
   @@index([streamId])
 }
 
+// PaymentState model - monotonic lifecycle for a payment transaction (issue #422).
+//
+// A successful wallet submission is NOT proof of indexing, finality, or
+// settlement. Each transition records an explicit timestamp and the source
+// that produced the evidence, and states only ever advance monotonically:
+//
+//   SUBMITTED -> INDEXED -> FINALIZED -> SETTLED
+//
+// Terminal non-success outcomes (FAILED, EXPIRED, REVERTED) and UNKNOWN are
+// represented explicitly and are never mapped to SETTLED. SETTLED may only be
+// reached from FINALIZED with chain evidence (never from client submission or
+// an SSE event alone). Amounts remain in exact base units (i128 as string)
+// until a documented display/export boundary.
+model PaymentState {
+  id                String    @id @default(uuid())
+  transactionHash   String    @unique
+  network           String    // Stellar network passphrase identifying the network
+  state             PaymentLifecycleState @default(SUBMITTED)
+  source            String    // Evidence source of the latest transition (e.g. "client", "indexer", "sse", "chain")
+  submittedAt       DateTime?
+  indexedAt         DateTime?
+  finalizedAt       DateTime?
+  settledAt         DateTime?
+  failedAt          DateTime?
+  expiredAt         DateTime?
+  revertedAt        DateTime?
+  amount            String?   // Exact base units (i128 as string); never a display value
+  ledger            Int?      // Ledger at which finality/settlement evidence was observed
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([network, state])
+  @@index([state])
+}
+
+enum PaymentLifecycleState {
+  SUBMITTED
+  INDEXED
+  FINALIZED
+  SETTLED
+  FAILED
+  EXPIRED
+  REVERTED
+  UNKNOWN
+}
+
 // StreamReleasePolicy model - verifier-backed conditional release policy (issue #214).
 //
 // A stream may be gated so that accrual/release only happens once a configured
@@ -172,4 +218,4 @@ model IndexerState {
 // for a closed period are frozen so downstream reconciliation stays
 // reproducible. Late or out-of-order events whose ledg
 
-/* … truncated 3009 chars — edit only what you need near the top … */
+/* … truncated 72 chars — edit only what you need near the top … */
