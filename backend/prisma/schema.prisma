@@ -166,40 +166,77 @@ model IndexerState {
   updatedAt   DateTime @updatedAt
 }
 
+// AccountingPeriod model - an immutable reporting period boundary (issue #419).
+//
+// Once a period is CLOSED its close record is never rewritten: totals reported
+// for a closed period are frozen so downstream reconciliation stays
+// reproducible. Late or out-of-order events whose ledger time falls inside a
+// closed period are NOT inserted into that period; instead they are recorded as
+// a PendingAdjustment attributed to the next open period (or an authorized
+// reopen). `closedAt`/`closedBy` capture the close provenance and are immutable
+// after close.
+model AccountingPeriod {
+  id          String   @id @default(uuid())
+  organizationId String
+  network     String
+  periodStart DateTime
+  periodEnd   DateTime
+  status      String   @default("OPEN") // "OPEN" | "CLOSED"
+  closedAt    DateTime?
+  closedBy    String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  adjustments PendingAdjustment[]
+
+  @@unique([organizationId, network, periodStart, periodEnd])
+  @@index([organizationId, network, status])
+}
+
+// PendingAdjustment model - a late/out-of-order event captured against a closed
+// period without mutating that period (issue #419).
+//
+// Provenance & policy:
+//   * `sourcePeriodId` is the closed period the event's ledger time belongs to;
+//     it is referenced for audit only and never mutated.
+//   * `targetPeriodId` is the next open period the adjustment is attributed to,
+//     or null when awaiting an authorized reopen.
+//   * `policy` records the treatment applied (e.g. "NEXT_OPEN_PERIOD" |
+//     "AUTHORIZED_REOPEN") so the decision is reproducible.
+//   * `eventId` + `ledgerSequence` preserve the originating event provenance and
+//     ordering within a ledger; `(eventId, sourcePeriodId)` is unique so a
+//     replayed event cannot create duplicate adjustments.
+//   * `amount` is stored in exact base units (i128 as string) and is never
+//     treated as on-chain settlement.
+model PendingAdjustment {
+  id             String   @id @default(uuid())
+  organizationId String
+  network        String
+  eventId        String   // Originating indexer event identifier (provenance)
+  ledgerSequence BigInt   // Ledger sequence for ordering within a ledger
+  ledgerTime     DateTime // Event ledger time used to classify the period
+  amount         String   // Exact base units (i128 as string)
+  tokenAddress   String
+  policy         String   // Treatment policy applied (e.g. "NEXT_OPEN_PERIOD")
+  status         String   @default("PENDING") // "PENDING" | "APPLIED" | "REOPENED"
+  sourcePeriodId String
+  targetPeriodId String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  sourcePeriod   AccountingPeriod @relation(fields: [sourcePeriodId], references: [id])
+
+  @@unique([eventId, sourcePeriodId])
+  @@index([organizationId, network, status])
+  @@index([sourcePeriodId])
+  @@index([targetPeriodId])
+  @@index([ledgerSequence])
+}
+
 // IndexerContractConfig model - per-contract indexing configuration (issue #247).
 //
 // Each row describes one contract deployment the indexer should follow. The
 // network passphrase is part of the identity, so the same contract address
-// deployed on testnet and mainnet are two distinct configurations with fully
-// isolated cursors, event schemas, and network identity. The legacy singleton
-// `IndexerState` row is retained for backward compatibility; when no
-// configuration exists the worker falls back to it.
-model IndexerContractConfig {
-  id                 String   @id @default(uuid())
-  contractAddress    String   // Soroban contract address (C...)
-  networkPassphrase  String   // Stellar network passphrase identifying the network
-  startLedger        Int      @default(0) // Inclusive ledger to begin indexing from
-  lastLedger         Int      @default(0) // Last ledger successfully processed
-  lastCursor         String?  // Paging token of the last processed event for this deployment
-  eventSchemaVersion Int      @default(1) // Version of the event schema this deployment emits
-  enabled            Boolean  @default(true)
-  createdAt          DateTime @default(now())
-  updatedAt          DateTime @updatedAt
+// deployed on testnet and mainnet are two distin
 
-  // Relations
-  events             StreamEvent[]
-
-  @@unique([contractAddress, networkPassphrase])
-  @@index([contractAddress, networkPassphrase])
-  @@index([enabled])
-}
-
-// LedgerCheckpoint model - durable proof of the exact ledger sequence, hash
-// signature, and event count the indexer ingested. Written on every ingestion
-// cycle so the worker can (a) prove the canonical chain still contains what it
-// indexed and (b) roll back deterministically when a fork replaces it.
-//
-// Snapshot contract (issue #228): the highest non-reverted ledgerSequence is the
-// single indexed checkpoint that ledger-co
-
-/* … truncated 5272 chars — edit only what you need near the top … */
+/* … truncated 1628 chars — edit only what you need near the top … */
