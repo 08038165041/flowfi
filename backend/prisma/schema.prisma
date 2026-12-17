@@ -170,141 +170,86 @@ model IndexerContractConfig {
 // indexed and (b) roll back deterministically when a fork replaces it.
 //
 // Snapshot contract (issue #228): the highest non-reverted ledgerSequence is the
-// single indexed checkpoint that ledger-consistent multi-resource snapshots are
-// pinned to. Stream, event, and balance reads for a snapshot MUST be filtered to
-// ledgerSequence <= that checkpoint so clients never combine data from different
-// ledgers. When the indexer lags behind the chain tip, the snapshot reports
-// staleness metadata and clients should retry rather than merge results.
-model LedgerCheckpoint {
-  ledgerSequence Int      @id
-  ledgerHash     String
-  parentHash     String
-  processedAt    DateTime @default(now())
-  eventsCount    Int
-  stateRootHash  String?
-  isReverted     Boolean  @default(false)
+// single indexed checkpoint that ledger-co
 
-  @@index([processedAt])
-  @@index([isReverted, ledgerSequence])
-}
-
-// StreamEvent model - indexer events for tracking all on-chain stream activities
-model StreamEvent {
-  id              String   @id @default(uuid())
-  streamId        BigInt   // Reference to on-chain stream ID (Soroban u64)
-  eventType       String   // EventType: "CREATED", "TOPPED_UP", "WITHDRAWN", "CANCELLED", "COMPLETED", "PAUSED", "RESUMED"
-  amount          String?  // Amount involved in the event (for top-ups, withdrawals)
-  transactionHash String   // Stellar transaction hash
-  ledgerSequence  Int      // Ledger sequence number
-  timestamp       BigInt   // Unix timestamp
-  metadata        String?  // JSON string for additional event data
-  configId        String?  // IndexerContractConfig this event was ingested under (issue #247)
-  createdAt       DateTime @default(now())
-
-  // Relations
-  stream          Stream   @relation(fields: [streamId], references: [streamId])
-  config          IndexerContractConfig? @relation(fields: [configId], references: [id], onDelete: SetNull)
-
-  @@unique([transactionHash, eventType])
-  @@index([configId])
-  @@index([streamId])
-  @@index([eventType])
-  @@index([streamId, eventType])
-  @@index([timestamp])
-  @@index([transactionHash])
-  @@index([createdAt])
-  @@index([streamId, timestamp])
-  // Canonical ordering index: (streamId, ledgerSequence) gives deterministic
-  // blockchain-ordered event listings. ledger_sequence is the total order on
-  // Stellar — no two events in different ledgers share a sequence number.
-  @@index([streamId, ledgerSequence])
-  // Snapshot index (issue #228): supports ledger-bounded event reads for a
-  // single checkpoint (ledgerSequence <= checkpoint) without a full scan.
-  @@index([ledgerSequence])
-}
-
-enum StreamStatus {
-  ACTIVE
-  COMPLETED
-  CANCELLED
-}
-
-// BackfillJob model - tracks historical backfill operations for bounded ledger ranges.
-
-// Organization model - groups wallet-linked members under a shared identity for
-// payroll and subscription workflows (issue #233). Personal wallet ownership and
-// signing authority remain distinct from organization membership: a wallet owns
-// its own key pair and signs on its own behalf; membership only grants the right
-// to act on organization-scoped resources according to a role (issue #234).
+// IndexerCompletenessVerifier model - opt-in configuration for comparing
+// independent RPC observations of bounded ledger ranges (issue #431).
 //
-// `network` is part of the organization identity so the same slug cannot be
-// reused across Stellar networks to collide on organization-scoped resources
-// (issue #236).
-model Organization {
-  id            String   @id @default(cuid())
-  name          String
-  slug          String
-  network       String   // Stellar network the organization is scoped to (testnet/mainnet)
-  ownerWalletAddress String
-  description   String?
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+// Each row binds a contract deployment to a set of independently configured RPC
+// providers. Verification is opt-in: when no enabled row exists the worker
+// behaves exactly as before. `maxLedgerRange` bounds the work performed per
+// verification cycle so a lagging provider cannot cause unbounded scans.
+model IndexerCompletenessVerifier {
+  id                String   @id @default(uuid())
+  contractAddress   String
+  networkPassphrase String
+  enabled           Boolean  @default(false)
+  maxLedgerRange    Int      @default(100) // Upper bound on ledgers compared per cycle
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
 
-  members       OrganizationMember[]
-  invitations   OrganizationInvitation[]
+  providers         IndexerVerifierProvider[]
+  observations      IndexerVerifierObservation[]
 
-  @@unique([slug, network])
-  @@index([network])
-  @@index([ownerWalletAddress])
+  @@unique([contractAddress, networkPassphrase])
+  @@index([enabled])
 }
 
-// OrganizationMember model - a wallet's membership within an organization,
-// carrying the role that determines which organization-scoped actions the
-// wallet may perform (issue #234).
-model OrganizationMember {
-  id             String   @id @default(cuid())
-  organizationId String
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  walletAddress  String
-  role           OrganizationRole @default(MEMBER)
-  invitedBy      String?    // Wallet that issued the invitation, if any
-  joinedAt       DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+// IndexerVerifierProvider model - one independently configured RPC provider
+// participating in completeness verification. `providerId` is an operator-chosen
+// stable label; `rpcUrl` must point at an independent provider so a single
+// provider outage or omission cannot mask itself.
+model IndexerVerifierProvider {
+  id          String   @id @default(uuid())
+  verifierId  String
+  providerId  String   // Operator-visible stable provider label
+  rpcUrl      String   // Independent Soroban RPC endpoint
+  enabled     Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 
-  @@unique([organizationId, walletAddress])
-  @@index([organizationId])
-  @@index([walletAddress])
+  verifier    IndexerCompletenessVerifier @relation(fields: [verifierId], references: [id], onDelete: Cascade)
+
+  @@unique([verifierId, providerId])
+  @@index([verifierId, enabled])
 }
 
-enum OrganizationRole {
-  OWNER
-  ADMIN
-  MEMBER
-}
+// IndexerVerifierObservation model - per-provider observation of a bounded
+// ledger range. Observations are recorded for audit and operator health only;
+// they are never applied as canonical stream data. `status` captures the
+// comparison outcome (AGREED, MISSING, CONFLICTING, DELAYED, TIMEOUT) and
+// `eventDigest` is a deterministic digest of the observed event identities so
+// conflicting payloads can be detected without storing raw events.
+model IndexerVerifierObservation {
+  id                String   @id @default(uuid())
+  verifierId        String
+  providerId        String
+  rangeStartLedger  Int
+  rangeEndLedger    Int
+  status            String   // AGREED | MISSING | CONFLICTING | DELAYED | TIMEOUT
+  eventDigest       String?  // Deterministic digest of observed event identities
+  eventCount        Int      @default(0)
+  observedAt        DateTime @default(now())
 
-// OrganizationInvitation model - a pending membership invitation. Invitations
-// are single-use, time-bound, and can be revoked before acceptance (issue #233).
-model OrganizationInvitation {
-  id               String   @id @default(cuid())
-  organizationId   String
-  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  walletAddress    String   // Wallet the invitation is addressed to
-  role             OrganizationRole @default(MEMBER)
-  token            String   @unique // Single-use acceptance token
-  status           OrganizationInvitationStatus @default(PENDING)
-  expiresAt        DateTime
-  acceptedAt       DateTime?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
+  verifier          IndexerCompletenessVerifier @relation(fields: [verifierId], references: [id], onDelete: Cascade)
 
-  @@index([organizationId])
-  @@index([walletAddress])
+  @@unique([verifierId, providerId, rangeStartLedger, rangeEndLedger])
+  @@index([verifierId, observedAt])
   @@index([status])
 }
 
-enum OrganizationInvitationStatus {
-  PENDING
-  ACCEPTED
-  REVOKED
-  EXPIRED
+// IndexerVerifierHealth model - operator-visible health snapshot for the
+// completeness verifier. Tracks provider agreement and verifier lag so
+// operators can detect a consistently incomplete provider. This is health
+// data only and never marks unverified data as canonical.
+model IndexerVerifierHealth {
+  id                String   @id @default(uuid())
+  verifierId        String   @unique
+  agreementRatio    Float    @default(0) // Fraction of providers agreeing on latest range
+  verifierLagLedgers Int     @default(0) // Ledgers behind the canonical indexer cursor
+  lastVerifiedLedger Int     @default(0)
+  lastStatus        String   @default("UNKNOWN")
+  updatedAt         DateTime @updatedAt
+
+  verifier          IndexerCompletenessVerifier @relation(fields: [verifierId], references: [id], onDelete: Cascade)
 }
