@@ -52,14 +52,13 @@ export {
 export type { PollRetryOptions } from './retry.js';
 export * from './stream-store.js';
 export {
-  DEFAULT_RESOURCE_BUDGET_LIMITS,
-  evaluateTransactionResourceBudget,
-  assertTransactionResourceBudget,
-  ResourceBudgetExceededError,
-} from './resource-budget.js';
+  IDEMPOTENCY_KEY_HEADER,
+  canonicalizeCommandPayload,
+  computePayloadFingerprint,
+  createIdempotencyMetadata,
+  buildIdempotencyHeaders,
+} from './idempotency.js';
 export type {
-  TransactionResourceUsage,
-  ResourceBudgetLimits,
-  ResourceBudgetFinding,
-  ResourceBudgetEvaluation,
-} from './resource-budget.js';
+  IdempotencyMetadata,
+  CreateIdempotencyMetadataInput,
+} from './idempotency.js';
