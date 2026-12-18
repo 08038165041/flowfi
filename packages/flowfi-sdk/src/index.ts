@@ -51,10 +51,14 @@ export {
 } from './retry.js';
 export type { PollRetryOptions } from './retry.js';
 export * from './stream-store.js';
-export { createBoundCursor, validateBoundCursor, assertBoundCursor } from './cursor-binding.js';
+export {
+  IDEMPOTENCY_KEY_HEADER,
+  canonicalizeCommandPayload,
+  computePayloadFingerprint,
+  createIdempotencyMetadata,
+  buildIdempotencyHeaders,
+} from './idempotency.js';
 export type {
-  BoundEventCursor,
-  CursorBindingExpectation,
-  CursorValidationCode,
-  CursorValidationResult,
-} from './cursor-binding.js';
+  IdempotencyMetadata,
+  CreateIdempotencyMetadataInput,
+} from './idempotency.js';
