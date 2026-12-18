@@ -51,9 +51,14 @@ export {
 } from './retry.js';
 export type { PollRetryOptions } from './retry.js';
 export * from './stream-store.js';
-export { FlowFiTransportError, classifyTransportError } from './transport-errors.js';
+export {
+  IDEMPOTENCY_KEY_HEADER,
+  canonicalizeCommandPayload,
+  computePayloadFingerprint,
+  createIdempotencyMetadata,
+  buildIdempotencyHeaders,
+} from './idempotency.js';
 export type {
-  TransportErrorCode,
-  TransportRuntime,
-  FlowFiTransportErrorOptions,
-} from './transport-errors.js';
+  IdempotencyMetadata,
+  CreateIdempotencyMetadataInput,
+} from './idempotency.js';
