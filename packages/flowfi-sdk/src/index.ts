@@ -52,20 +52,13 @@ export {
 export type { PollRetryOptions } from './retry.js';
 export * from './stream-store.js';
 export {
-  STROOPS_PER_UNIT,
-  parseDecimalToStroops,
-  formatStroopsToDecimal,
-  addStroops,
-  subStroops,
-  createNativeAsset,
-  createIssuedAsset,
-  createContractAsset,
-  canonicalAssetKey,
-} from './primitives.js';
+  IDEMPOTENCY_KEY_HEADER,
+  canonicalizeCommandPayload,
+  computePayloadFingerprint,
+  createIdempotencyMetadata,
+  buildIdempotencyHeaders,
+} from './idempotency.js';
 export type {
-  StroopAmount,
-  NativeAssetIdentity,
-  IssuedAssetIdentity,
-  ContractAssetIdentity,
-  AssetIdentity,
-} from './primitives.js';
+  IdempotencyMetadata,
+  CreateIdempotencyMetadataInput,
+} from './idempotency.js';
