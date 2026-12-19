@@ -632,7 +632,20 @@ export async function discardDeadLetterEvent(
     throw new DeadLetterNotFoundError(id);
   }
 
-  await prisma.indexerDeadLetterEvent.delete({ where: { id } });
+  await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`
+      INSERT INTO "IndexerCompletenessIncident"
+        ("id", "eventId", "eventType", "txHash", "ledgerSequence", "discardedBy")
+      VALUES (
+        ${randomUUID()}, ${record.eventId}, ${record.eventType}, ${record.txHash},
+        ${record.ledgerSequence}, ${discardedBy}
+      )
+      ON CONFLICT ("eventId", "eventType") DO UPDATE SET
+        "discardedBy" = EXCLUDED."discardedBy",
+        "resolvedAt" = NULL
+    `;
+    await tx.indexerDeadLetterEvent.delete({ where: { id } });
+  });
 
   logger.warn(
     `[IndexerService] DISCARDED dead-letter ${id} (${record.eventType}, txHash=${record.txHash}, ` +
@@ -646,6 +659,69 @@ export async function discardDeadLetterEvent(
     txHash: record.txHash,
     ledgerSequence: record.ledgerSequence,
   };
+}
+
+const REPLAY_EVENT_TYPE_MAP: Readonly<Record<string, string>> = {
+  stream_created: 'CREATED',
+  stream_topped_up: 'TOPPED_UP',
+  tokens_withdrawn: 'WITHDRAWN',
+  stream_paused: 'PAUSED',
+  stream_resumed: 'RESUMED',
+  stream_cancelled: 'CANCELLED',
+  stream_completed: 'COMPLETED',
+  fee_collected: 'FEE_COLLECTED',
+  fee_config_updated: 'FEE_CONFIG_UPDATED',
+  admin_transferred: 'ADMIN_TRANSFERRED',
+};
+
+/** Resolve a discarded incident only after its event is indexed on a canonical checkpoint. */
+export async function resolveCompletenessIncident(
+  id: string,
+): Promise<{ id: string; resolvedAt: Date }> {
+  return prisma.$transaction(async (tx) => {
+    const [incident] = await tx.$queryRaw<
+      Array<{
+        id: string;
+        eventType: string;
+        txHash: string;
+        ledgerSequence: number;
+        resolvedAt: Date | null;
+      }>
+    >`
+      SELECT "id", "eventType", "txHash", "ledgerSequence", "resolvedAt"
+      FROM "IndexerCompletenessIncident"
+      WHERE "id" = ${id}
+    `;
+    if (!incident) throw new DeadLetterNotFoundError(id);
+    if (incident.resolvedAt) return { id, resolvedAt: incident.resolvedAt };
+
+    const persistedEventType = REPLAY_EVENT_TYPE_MAP[incident.eventType];
+    if (!persistedEventType) {
+      throw new Error('Incident event type cannot be verified against indexed events');
+    }
+    const [checkpoint, indexedEvent] = await Promise.all([
+      tx.ledgerCheckpoint.findUnique({ where: { ledgerSequence: incident.ledgerSequence } }),
+      tx.streamEvent.findFirst({
+        where: {
+          transactionHash: incident.txHash,
+          ledgerSequence: incident.ledgerSequence,
+          eventType: persistedEventType,
+        },
+        select: { id: true },
+      }),
+    ]);
+    if (!checkpoint || checkpoint.isReverted || !indexedEvent) {
+      throw new Error('Incident is unresolved until its event is indexed in a canonical ledger');
+    }
+
+    const resolvedAt = new Date();
+    await tx.$executeRaw`
+      UPDATE "IndexerCompletenessIncident"
+      SET "resolvedAt" = ${resolvedAt}
+      WHERE "id" = ${id} AND "resolvedAt" IS NULL
+    `;
+    return { id, resolvedAt };
+  }, { isolationLevel: 'Serializable' });
 }
 
 export class DeadLetterNotFoundError extends Error {

@@ -176,4 +176,18 @@ describe('GET /health', () => {
     expect(res.body.indexerDegraded).toBe(true);
     expect(res.body.checks.indexer.status).toBe('degraded');
   });
+
+  it('does not report healthy while quarantined events or discarded incidents remain', async () => {
+    vi.stubEnv('STREAM_CONTRACT_ID', '');
+    prismaMock.$queryRaw
+      .mockResolvedValueOnce([{ '?column?': 1n }])
+      .mockResolvedValueOnce([{ count: 1n }]);
+
+    const res = await request(app).get('/health');
+
+    expect(res.status).toBe(503);
+    expect(res.body.status).toBe('degraded');
+    expect(res.body.unresolvedIndexerIssues).toBe(1);
+    expect(res.body.checks.indexer.status).toBe('degraded');
+  });
 });

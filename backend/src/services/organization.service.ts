@@ -1,5 +1,6 @@
 import { prisma } from '../lib/prisma.js';
 import { organizationRepository } from '../repositories/organization.repository.js';
+import { recordAuditEvent } from './audit.service.js';
 import * as crypto from 'crypto';
 import type { OrganizationMembershipRecord, OrganizationRole } from '../middleware/organization.js';
 
@@ -43,23 +44,32 @@ export async function createOrganization(input: {
 }> {
   const { ownerWalletAddress, name, slug, network } = input;
 
-  const organization = await prisma.organization.create({
-    data: {
-      name,
-      slug,
-      network,
-      ownerWalletAddress,
-      members: {
-        create: {
-          walletAddress: ownerWalletAddress,
-          role: 'OWNER',
+  return prisma.$transaction(async (tx) => {
+    const organization = await tx.organization.create({
+      data: {
+        name,
+        slug,
+        network,
+        ownerWalletAddress,
+        members: {
+          create: {
+            walletAddress: ownerWalletAddress,
+            role: 'OWNER',
+          },
         },
       },
-    },
-    select: { id: true, slug: true, network: true, ownerWalletAddress: true },
+      select: { id: true, slug: true, network: true, ownerWalletAddress: true },
+    });
+    await recordAuditEvent({
+      actor: ownerWalletAddress,
+      action: 'organization.created',
+      targetType: 'organization',
+      targetId: organization.id,
+      outcome: 'success',
+      after: { slug: organization.slug, network: organization.network },
+    }, tx);
+    return organization;
   });
-
-  return organization;
 }
 
 /**
@@ -149,19 +159,29 @@ export async function inviteMember(input: {
   const token = cryptoRandomToken();
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
 
-  const invitation = await prisma.organizationInvitation.create({
-    data: {
-      organizationId,
-      walletAddress: inviteeWalletAddress,
-      role,
-      token,
-      status: 'PENDING',
-      expiresAt,
-      invitedBy: inviterWalletAddress,
-    },
-    select: { token: true, expiresAt: true },
+  const invitation = await prisma.$transaction(async (tx) => {
+    const created = await tx.organizationInvitation.create({
+      data: {
+        organizationId,
+        walletAddress: inviteeWalletAddress,
+        role,
+        token,
+        status: 'PENDING',
+        expiresAt,
+        invitedBy: inviterWalletAddress,
+      },
+      select: { token: true, expiresAt: true },
+    });
+    await recordAuditEvent({
+      actor: inviterWalletAddress,
+      action: 'organization.member.invited',
+      targetType: 'organization',
+      targetId: organizationId,
+      outcome: 'success',
+      metadata: { role },
+    }, tx);
+    return created;
   });
-
   return { token: invitation.token, expiresAt: invitation.expiresAt.toISOString() };
 }
 
@@ -212,9 +232,19 @@ export async function acceptInvitation(input: {
     },
   });
   if (existing) {
-    await prisma.organizationInvitation.update({
-      where: { id: invitation.id },
-      data: { status: 'ACCEPTED', acceptedAt: new Date() },
+    await prisma.$transaction(async (tx) => {
+      await tx.organizationInvitation.update({
+        where: { id: invitation.id },
+        data: { status: 'ACCEPTED', acceptedAt: new Date() },
+      });
+      await recordAuditEvent({
+        actor: walletAddress,
+        action: 'organization.member.invitation.accepted',
+        targetType: 'organization',
+        targetId: invitation.organizationId,
+        outcome: 'success',
+        metadata: { role: existing.role },
+      }, tx);
     });
     return {
       organizationId: invitation.organizationId,
@@ -224,18 +254,28 @@ export async function acceptInvitation(input: {
     };
   }
 
-  const membership = await prisma.organizationMember.create({
-    data: {
-      organizationId: invitation.organizationId,
-      walletAddress,
-      role: invitation.role,
-      invitedBy: invitation.invitedBy,
-    },
-  });
-
-  await prisma.organizationInvitation.update({
-    where: { id: invitation.id },
-    data: { status: 'ACCEPTED', acceptedAt: new Date() },
+  const membership = await prisma.$transaction(async (tx) => {
+    const created = await tx.organizationMember.create({
+      data: {
+        organizationId: invitation.organizationId,
+        walletAddress,
+        role: invitation.role,
+        invitedBy: invitation.invitedBy,
+      },
+    });
+    await tx.organizationInvitation.update({
+      where: { id: invitation.id },
+      data: { status: 'ACCEPTED', acceptedAt: new Date() },
+    });
+    await recordAuditEvent({
+      actor: walletAddress,
+      action: 'organization.member.invitation.accepted',
+      targetType: 'organization',
+      targetId: invitation.organizationId,
+      outcome: 'success',
+      metadata: { role: created.role },
+    }, tx);
+    return created;
   });
 
   return {
@@ -302,13 +342,23 @@ export async function removeMember(input: {
     }
   }
 
-  await prisma.organizationMember.delete({
-    where: {
-      organizationId_walletAddress: {
-        organizationId,
-        walletAddress: targetWalletAddress,
+  await prisma.$transaction(async (tx) => {
+    await tx.organizationMember.delete({
+      where: {
+        organizationId_walletAddress: {
+          organizationId,
+          walletAddress: targetWalletAddress,
+        },
       },
-    },
+    });
+    await recordAuditEvent({
+      actor: actorWalletAddress,
+      action: 'organization.member.removed',
+      targetType: 'organization',
+      targetId: organizationId,
+      outcome: 'success',
+      metadata: { removedRole: target.role },
+    }, tx);
   });
 
   return { removed: true };
@@ -320,8 +370,8 @@ export async function removeMember(input: {
  *
  * The summary reconciles configured treasury assets (deposited amounts),
  * recorded fees, and outstanding payment liabilities (deposited but not yet
- * withdrawn) against the source ledger. Access is restricted to OWNER/ADMIN
- * callers by the route middleware.
+ * withdrawn) against the source ledger. The route applies a role-based field
+ * projection before serializing the summary.
  */
 export async function getTreasurySummary(input: {
   organizationId: string;
@@ -338,10 +388,6 @@ export async function getTreasurySummary(input: {
   if (!membership) {
     throw new Error('Actor is not a member of this organization');
   }
-  if (membership.role !== 'OWNER' && membership.role !== 'ADMIN') {
-    throw new Error('Treasury summary is restricted to owners and admins');
-  }
-
   // Source ledger: the latest non-reverted checkpoint, falling back to the
   // indexer state when no checkpoint exists.
   const checkpoint = await prisma.ledgerCheckpoint.findFirst({
@@ -371,7 +417,8 @@ export async function getTreasurySummary(input: {
   // Aggregate stream balances per token. Streams are not network-scoped in the
   // legacy schema, so we summarize all streams and tag the network in the
   // response for operator awareness (issue #236 migration note).
-  const streams = await prisma.stream.findMany({
+  const canViewFinancialFields = membership.role === 'OWNER' || membership.role === 'ADMIN';
+  const streams = canViewFinancialFields ? await prisma.stream.findMany({
     where: {},
     select: {
       tokenAddress: true,
@@ -379,7 +426,7 @@ export async function getTreasurySummary(input: {
       withdrawnAmount: true,
       isActive: true,
     },
-  });
+  }) : [];
 
   const assetsByToken = new Map<string, { deposited: bigint; withdrawn: bigint }>();
   let outstandingLiabilities = 0n;
@@ -412,10 +459,10 @@ export async function getTreasurySummary(input: {
 
   // Recorded fees from FEE_COLLECTED events (grouped in SQL by the admin
   // metrics endpoint pattern). Here we aggregate in Node over the event table.
-  const feeEvents = await prisma.streamEvent.findMany({
+  const feeEvents = canViewFinancialFields ? await prisma.streamEvent.findMany({
     where: { eventType: 'FEE_COLLECTED' },
     select: { amount: true, metadata: true },
-  });
+  }) : [];
 
   for (const event of feeEvents) {
     let token = 'unknown';
