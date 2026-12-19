@@ -19,6 +19,18 @@ import {
 } from '../../services/organization.service.js';
 import { organizationRepository } from '../../repositories/organization.repository.js';
 import { requireRequestNetwork } from '../../middleware/organization.js';
+import {
+  OrgCredentialError,
+  createOrgCredential,
+  listOrgCredentials,
+  getOrgCredential,
+  revokeOrgCredential,
+  listOrgCredentialAuditEvents,
+} from '../../services/org-credential.service.js';
+import {
+  exportOrgAuditLog,
+  type OrgAuditEventType,
+} from '../../services/org-audit-log.service.js';
 
 const router = Router();
 
@@ -445,5 +457,401 @@ function getAuthenticatedWallet(req: Request): string | null {
   const user = (req as Request & { user?: { walletAddress?: string; publicKey?: string } }).user;
   return user?.walletAddress ?? user?.publicKey ?? null;
 }
+
+// ─── Organization-scoped API credentials (#445) ───────────────────────────────
+
+function handleOrgCredentialError(res: Response, err: unknown): void {
+  if (err instanceof OrgCredentialError) {
+    res.status(err.status).json({
+      error: { code: err.code, message: err.message, recoveryHint: err.recoveryHint },
+    });
+    return;
+  }
+  res.status(500).json({ error: 'An unexpected error occurred managing org credentials.' });
+}
+
+function getOrgAuditMeta(req: Request): {
+  requestId?: string;
+  ip?: string;
+  userAgent?: string;
+} {
+  const header = (name: string) => {
+    const v = req.headers[name];
+    return typeof v === 'string' ? v : Array.isArray(v) ? v[0] : undefined;
+  };
+  return {
+    ...(header('x-request-id') ? { requestId: header('x-request-id') } : {}),
+    ...(req.ip ? { ip: req.ip } : {}),
+    ...(header('user-agent') ? { userAgent: header('user-agent') } : {}),
+  };
+}
+
+/**
+ * @openapi
+ * /organizations/{organizationId}/credentials:
+ *   post:
+ *     tags: [Organizations, Credentials]
+ *     summary: Issue a capability-scoped API credential for the organization
+ *     description: |
+ *       Creates an organization-scoped API credential with an explicit,
+ *       server-enforced capability set. The issuing wallet's role determines the
+ *       maximum scope set the credential may carry (privilege-escalation guard:
+ *       MEMBER credentials are read-only). The plaintext `secret` is returned
+ *       **once** and never stored or displayed again.
+ *
+ *       Requires OWNER or ADMIN role to issue write-capable credentials.
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: organizationId
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [name, scopes]
+ *             properties:
+ *               name: { type: string, maxLength: 100 }
+ *               scopes:
+ *                 type: array
+ *                 items: { type: string }
+ *               expiresInSeconds: { type: integer, minimum: 60, maximum: 31536000 }
+ *     responses:
+ *       201:
+ *         description: Credential created with one-time plaintext secret
+ *       400:
+ *         $ref: '#/components/responses/BadRequest'
+ *       401:
+ *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         $ref: '#/components/responses/Forbidden'
+ *       409:
+ *         $ref: '#/components/responses/Conflict'
+ */
+router.post(
+  '/:organizationId/credentials',
+  requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN', 'MEMBER']),
+  async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const { organizationId } = req.params;
+    const actor = getAuthenticatedWallet(req)!;
+    const membership = res.locals.organizationMembership as { role: OrganizationRole; network: string };
+    const network = requireRequestNetwork(req);
+    const body =
+      req.body !== null && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>)
+        : {};
+
+    try {
+      const result = createOrgCredential({
+        organizationId,
+        network,
+        issuedBy: actor,
+        issuerRole: membership.role,
+        name: body['name'],
+        scopes: body['scopes'],
+        expiresInSeconds: body['expiresInSeconds'],
+        ...getOrgAuditMeta(req),
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      handleOrgCredentialError(res, err);
+    }
+  },
+);
+
+/**
+ * @openapi
+ * /organizations/{organizationId}/credentials:
+ *   get:
+ *     tags: [Organizations, Credentials]
+ *     summary: List API credentials for the organization
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: organizationId
+ *         required: true
+ *         schema: { type: string }
+ *       - in: query
+ *         name: includeInactive
+ *         schema: { type: boolean, default: true }
+ *     responses:
+ *       200:
+ *         description: Organization credential metadata list
+ */
+router.get(
+  '/:organizationId/credentials',
+  requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN', 'MEMBER']),
+  (req: Request, res: Response) => {
+    const { organizationId } = req.params;
+    const network = requireRequestNetwork(req);
+    const includeInactive = req.query['includeInactive'] !== 'false';
+    const credentials = listOrgCredentials(organizationId, network, { includeInactive });
+    res.json({ credentials });
+  },
+);
+
+/**
+ * @openapi
+ * /organizations/{organizationId}/credentials/{credentialId}:
+ *   get:
+ *     tags: [Organizations, Credentials]
+ *     summary: Get metadata for a single org-scoped API credential
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: organizationId
+ *         required: true
+ *         schema: { type: string }
+ *       - in: path
+ *         name: credentialId
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Credential metadata (no secret)
+ *       404:
+ *         $ref: '#/components/responses/NotFound'
+ */
+router.get(
+  '/:organizationId/credentials/:credentialId',
+  requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN', 'MEMBER']),
+  (req: Request, res: Response) => {
+    const { organizationId, credentialId } = req.params;
+    const network = requireRequestNetwork(req);
+    const credential = getOrgCredential(credentialId!, organizationId!, network);
+    if (!credential) {
+      res.status(404).json({ error: { code: 'CREDENTIAL_NOT_FOUND', message: 'Organization credential not found' } });
+      return;
+    }
+    res.json({ credential });
+  },
+);
+
+/**
+ * @openapi
+ * /organizations/{organizationId}/credentials/{credentialId}:
+ *   delete:
+ *     tags: [Organizations, Credentials]
+ *     summary: Revoke an org-scoped API credential immediately
+ *     description: |
+ *       Immediately revokes the specified credential. Idempotent for already-
+ *       revoked credentials. OWNER or ADMIN role required.
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: organizationId
+ *         required: true
+ *         schema: { type: string }
+ *       - in: path
+ *         name: credentialId
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Credential revoked
+ *       403:
+ *         $ref: '#/components/responses/Forbidden'
+ *       404:
+ *         $ref: '#/components/responses/NotFound'
+ */
+router.delete(
+  '/:organizationId/credentials/:credentialId',
+  requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN']),
+  (req: Request, res: Response) => {
+    const { organizationId, credentialId } = req.params;
+    const network = requireRequestNetwork(req);
+    const actor = getAuthenticatedWallet(req)!;
+    const rawReason =
+      req.body !== null &&
+      typeof req.body === 'object' &&
+      typeof (req.body as Record<string, unknown>)['reason'] === 'string'
+        ? ((req.body as Record<string, unknown>)['reason'] as string)
+        : undefined;
+
+    try {
+      const result = revokeOrgCredential({
+        credentialId: credentialId!,
+        organizationId: organizationId!,
+        network,
+        revokedBy: actor,
+        ...(rawReason !== undefined ? { reason: rawReason } : {}),
+        ...getOrgAuditMeta(req),
+      });
+      res.json(result);
+    } catch (err) {
+      handleOrgCredentialError(res, err);
+    }
+  },
+);
+
+/**
+ * @openapi
+ * /organizations/{organizationId}/credentials/{credentialId}/audit:
+ *   get:
+ *     tags: [Organizations, Credentials]
+ *     summary: List audit events for an org-scoped API credential
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: organizationId
+ *         required: true
+ *         schema: { type: string }
+ *       - in: path
+ *         name: credentialId
+ *         required: true
+ *         schema: { type: string }
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+ *     responses:
+ *       200:
+ *         description: Audit events for the credential
+ *       404:
+ *         $ref: '#/components/responses/NotFound'
+ */
+router.get(
+  '/:organizationId/credentials/:credentialId/audit',
+  requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN']),
+  (req: Request, res: Response) => {
+    const { organizationId, credentialId } = req.params;
+    const network = requireRequestNetwork(req);
+    const rawLimit = req.query['limit'];
+    const limit =
+      typeof rawLimit === 'string' && /^\d+$/.test(rawLimit)
+        ? Number.parseInt(rawLimit, 10)
+        : undefined;
+
+    try {
+      const events = listOrgCredentialAuditEvents(organizationId!, network, {
+        credentialId: credentialId!,
+        ...(limit !== undefined ? { limit } : {}),
+      });
+      res.json({ events });
+    } catch (err) {
+      handleOrgCredentialError(res, err);
+    }
+  },
+);
+
+// ─── Organization audit-log export (#444) ─────────────────────────────────────
+
+/**
+ * @openapi
+ * /organizations/{organizationId}/audit-log:
+ *   get:
+ *     tags: [Organizations]
+ *     summary: Export the organization membership and policy audit log
+ *     description: |
+ *       Returns a stable, append-only page of membership, invitation, role,
+ *       and policy events. Pages are ordered by (occurredAt, eventId) so
+ *       concurrent events never collapse. The `nextCursor` is an HMAC-signed,
+ *       query-bound token; replaying it against a different query returns
+ *       `CURSOR_MISMATCH`.
+ *
+ *       Role isolation:
+ *         - OWNER / ADMIN: all events in the organization.
+ *         - MEMBER: only events where they are the actor or the subject.
+ *
+ *       Invitation secrets and unrelated personal data are excluded from every
+ *       exported record.
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: organizationId
+ *         required: true
+ *         schema: { type: string }
+ *       - in: query
+ *         name: network
+ *         schema: { type: string, enum: [testnet, mainnet] }
+ *       - in: query
+ *         name: cursor
+ *         schema: { type: string }
+ *         description: Signed page cursor from a previous response
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+ *       - in: query
+ *         name: eventType
+ *         schema: { type: string }
+ *         description: Optional event-type filter
+ *     responses:
+ *       200:
+ *         description: Paginated audit events
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 events:
+ *                   type: array
+ *                 nextCursor:
+ *                   type: string
+ *                   nullable: true
+ *                 redacted:
+ *                   type: boolean
+ *       400:
+ *         description: Malformed, tampered, expired, or mismatched cursor
+ *       401:
+ *         $ref: '#/components/responses/Unauthorized'
+ *       403:
+ *         $ref: '#/components/responses/Forbidden'
+ *       404:
+ *         $ref: '#/components/responses/NotFound'
+ */
+router.get(
+  '/:organizationId/audit-log',
+  requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN', 'MEMBER']),
+  (req: Request, res: Response) => {
+    const { organizationId } = req.params;
+    const network = requireRequestNetwork(req);
+    const actor = getAuthenticatedWallet(req)!;
+    const membership = res.locals.organizationMembership as { role: OrganizationRole };
+
+    const rawCursor = typeof req.query['cursor'] === 'string' ? req.query['cursor'] : undefined;
+    const rawLimit = req.query['limit'];
+    const limit =
+      typeof rawLimit === 'string' && /^\d+$/.test(rawLimit)
+        ? Number.parseInt(rawLimit, 10)
+        : undefined;
+    const rawEventType = req.query['eventType'];
+    const eventTypeFilter =
+      typeof rawEventType === 'string' ? (rawEventType as OrgAuditEventType) : undefined;
+
+    try {
+      const page = exportOrgAuditLog({
+        organizationId: organizationId!,
+        network,
+        callerWalletAddress: actor,
+        callerRole: membership.role,
+        cursor: rawCursor,
+        ...(limit !== undefined ? { limit } : {}),
+        ...(eventTypeFilter ? { eventTypeFilter } : {}),
+      });
+      res.json(page);
+    } catch (err: unknown) {
+      if (
+        err instanceof Error &&
+        (err as Error & { isCursorError?: boolean }).isCursorError
+      ) {
+        const cursorErr = err as Error & { code?: string };
+        res.status(400).json({
+          error: { code: cursorErr.code ?? 'CURSOR_INVALID', message: err.message },
+        });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to export audit log' });
+    }
+  },
+);
 
 export default router;
