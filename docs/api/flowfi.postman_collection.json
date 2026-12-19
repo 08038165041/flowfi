@@ -533,6 +533,115 @@
               "body": "{\n  \"activeConnections\": 3,\n  \"timestamp\": \"2024-02-21T14:30:00.000Z\"\n}"
             }
           ]
+        },
+        {
+          "name": "Organizations (audit controls)",
+          "description": "Organization audit endpoints. Requests require an authenticated wallet; audit export is OWNER/ADMIN and retention changes are OWNER-only.",
+          "item": [
+            {
+              "name": "Export organization audit events",
+              "request": {
+                "method": "GET",
+                "header": [
+                  { "key": "Authorization", "value": "Bearer {{authToken}}" }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/organizations/{{organizationId}}/audit-events/export?limit=100",
+                  "host": ["{{baseUrl}}"],
+                  "path": ["v1", "organizations", "{{organizationId}}", "audit-events", "export"],
+                  "query": [{ "key": "limit", "value": "100" }]
+                },
+                "description": "Downloads one signed-cursor page of organization audit events. OWNER/ADMIN only. Add the returned `nextCursor` as the `cursor` query parameter to continue."
+              },
+              "response": []
+            },
+            {
+              "name": "Update organization audit retention",
+              "request": {
+                "method": "PUT",
+                "header": [
+                  { "key": "Authorization", "value": "Bearer {{authToken}}" },
+                  { "key": "Content-Type", "value": "application/json" }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"retentionDays\": 365,\n  \"legalHold\": true\n}",
+                  "options": { "raw": { "language": "json" } }
+                },
+                "url": {
+                  "raw": "{{baseUrl}}/v1/organizations/{{organizationId}}/audit-retention",
+                  "host": ["{{baseUrl}}"],
+                  "path": ["v1", "organizations", "{{organizationId}}", "audit-retention"]
+                },
+                "description": "OWNER-only. Legal hold prevents expiration cleanup while enabled."
+              },
+              "response": []
+            }
+          ]
+        },
+        {
+          "name": "Admin (indexer integrity)",
+          "description": "Platform-admin endpoints for ledger attestations and completeness incidents.",
+          "item": [
+            {
+              "name": "Create ledger range attestation",
+              "request": {
+                "method": "GET",
+                "header": [
+                  { "key": "Authorization", "value": "Bearer {{adminToken}}" }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/admin/indexer/attestations?startLedger={{startLedger}}&endLedger={{endLedger}}",
+                  "host": ["{{baseUrl}}"],
+                  "path": ["v1", "admin", "indexer", "attestations"],
+                  "query": [
+                    { "key": "startLedger", "value": "{{startLedger}}" },
+                    { "key": "endLedger", "value": "{{endLedger}}" }
+                  ]
+                },
+                "description": "Creates an attestation for a contiguous canonical ledger range with complete checkpoints."
+              },
+              "response": []
+            },
+            {
+              "name": "Get ledger range attestation",
+              "request": {
+                "method": "GET",
+                "header": [
+                  { "key": "Authorization", "value": "Bearer {{adminToken}}" }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/admin/indexer/attestations/{{attestationId}}",
+                  "host": ["{{baseUrl}}"],
+                  "path": ["v1", "admin", "indexer", "attestations", "{{attestationId}}"]
+                },
+                "description": "Returns the saved attestation and whether a later rollback invalidated it."
+              },
+              "response": []
+            },
+            {
+              "name": "Resolve completeness incident",
+              "request": {
+                "method": "POST",
+                "header": [
+                  { "key": "Authorization", "value": "Bearer {{adminToken}}" },
+                  { "key": "Content-Type", "value": "application/json" }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"confirm\": true\n}",
+                  "options": { "raw": { "language": "json" } }
+                },
+                "url": {
+                  "raw": "{{baseUrl}}/v1/admin/indexer/completeness-incidents/{{incidentId}}/resolve",
+                  "host": ["{{baseUrl}}"],
+                  "path": ["v1", "admin", "indexer", "completeness-incidents", "{{incidentId}}", "resolve"]
+                },
+                "description": "Resolves an incident only after its event is present in a canonical checkpoint."
+              },
+              "response": []
+            }
+          ]
         }
       ]
     }
