@@ -52,6 +52,10 @@ scrape_configs:
 | `flowfi_indexer_lag_ledgers` | Gauge | — | `network - current` |
 | `flowfi_indexer_polls_total` | Counter | `outcome` | Poll cycles: `processed` / `empty` / `rpc_error` |
 | `flowfi_indexer_events_processed_total` | Counter | `eventType`, `result` | Events dispatched: `processed` / `quarantined` |
+| `flowfi_indexer_incomplete_pages_total` | Counter | — | Fetched event pages with one or more quarantined events |
+| `flowfi_indexer_incomplete_batches_total` | Counter | — | Persistence batches with one or more quarantined events |
+| `flowfi_indexer_unresolved_completeness_issues` | Gauge | — | Quarantined events and discarded-event incidents awaiting resolution, capped at 10,001 |
+| `flowfi_indexer_recovery_duration_seconds` | Histogram | `outcome` | Time to complete a rollback and recovery, by success/failure |
 | `flowfi_sse_active_connections` | Gauge | `topic` | Live SSE clients. `topic="total"` is the reserved aggregate |
 | `flowfi_sse_max_connections` | Gauge | — | Configured SSE ceiling |
 | `flowfi_sse_connections_total` | Counter | — | Clients accepted since start |
@@ -113,6 +117,29 @@ When every provider for a network is exhausted, calls fail fast and the
 | SSE saturation | `flowfi_sse_active_connections{topic="total"} / flowfi_sse_max_connections > 0.8` |
 | DB pool contention | `flowfi_db_pool_waiting_requests > 0 for 2m` |
 | Quarantined events | `increase(flowfi_indexer_events_processed_total{result="quarantined"}[1h]) > 0` |
+| Incomplete indexer batches | `increase(flowfi_indexer_incomplete_batches_total[5m]) > 0` |
+| Incomplete event pages | `increase(flowfi_indexer_incomplete_pages_total[5m]) > 0` |
+| Unresolved indexer completeness issues | `flowfi_indexer_unresolved_completeness_issues > 0` |
+| Slow indexer recovery | `histogram_quantile(0.95, rate(flowfi_indexer_recovery_duration_seconds_bucket{outcome="success"}[1h])) > 300` |
+
+### Indexer completeness and recovery SLO signals
+
+The existing ledger-lag gauges measure ingest freshness. The incomplete-batch
+page counter records a fetched response page containing one or more failed
+events, and the batch counter measures partial persistence after per-event
+fallback, while the
+unresolved-completeness gauge includes quarantined events and discarded-event
+incidents and is refreshed on each authorized scrape using a bounded database
+scan (values above 10,000 are reported as 10,001). These are
+separate indicators: a low lag value does not mean all events were accepted.
+Reorg rollback duration is observed separately for successful and failed
+recovery attempts. A recovery in progress or an unresolved quarantine must not
+be described as a complete index.
+
+Use the indexer recovery and dead-letter procedures in
+[`../indexer-operations.md`](../indexer-operations.md). Alert expressions above
+are starting thresholds and should be tuned to the deployment's recovery
+objective.
 
 ## Rollback decision evidence
 

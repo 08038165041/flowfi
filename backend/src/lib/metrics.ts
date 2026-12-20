@@ -194,6 +194,36 @@ export const indexerLastSuccessTimestamp = new Gauge({
   registers: [registry],
 });
 
+/** Batches that fell back to per-event persistence and quarantined one or more events. */
+export const indexerIncompleteBatchesTotal = new Counter({
+  name: 'flowfi_indexer_incomplete_batches_total',
+  help: 'Indexer persistence batches with at least one quarantined event',
+  registers: [registry],
+});
+
+/** RPC event pages containing at least one quarantined event. */
+export const indexerIncompletePagesTotal = new Counter({
+  name: 'flowfi_indexer_incomplete_pages_total',
+  help: 'Fetched Soroban event pages containing one or more quarantined events',
+  registers: [registry],
+});
+
+/** Bounded current count of quarantined events still awaiting operator action. */
+export const indexerUnresolvedCompletenessIssues = new Gauge({
+  name: 'flowfi_indexer_unresolved_completeness_issues',
+  help: 'Quarantined events and discarded-event incidents awaiting resolution, capped at 10001',
+  registers: [registry],
+});
+
+/** Time to complete a rollback and resume ingestion after a detected reorg. */
+export const indexerRecoveryDuration = new Histogram({
+  name: 'flowfi_indexer_recovery_duration_seconds',
+  help: 'Duration of indexer reorg rollback and recovery',
+  labelNames: ['outcome'] as const,
+  buckets: [1, 5, 15, 30, 60, 120, 300, 900, 1800],
+  registers: [registry],
+});
+
 // ─── SSE ─────────────────────────────────────────────────────────────────────
 
 /**
@@ -454,6 +484,10 @@ export const httpRequestDuration = new Histogram({
 /** Record a completed rollback for alerting; 0 clears the gauge after a clean run. */
 export function setIndexerRevertedLedgers(count: number): void {
   indexerRevertedLedgers.set(count);
+}
+
+export function setIndexerUnresolvedCompletenessIssues(count: number): void {
+  indexerUnresolvedCompletenessIssues.set(Math.max(0, Math.min(10_001, count)));
 }
 
 export function setIndexerLedgers(currentLedger: number, networkLedger: number): void {

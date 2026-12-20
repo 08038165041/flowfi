@@ -17,6 +17,12 @@ import {
   removeMember,
   getTreasurySummary,
 } from '../../services/organization.service.js';
+import { projectTreasuryReport } from '../../services/organization-report-projection.service.js';
+import {
+  exportOrganizationAuditEvents,
+  OrganizationAuditExportError,
+  updateOrganizationAuditRetention,
+} from '../../services/organization-audit-export.service.js';
 import { organizationRepository } from '../../repositories/organization.repository.js';
 import { requireRequestNetwork } from '../../middleware/organization.js';
 import {
@@ -423,7 +429,7 @@ router.delete(
  */
 router.get(
   '/:organizationId/treasury/summary',
-  requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN']),
+  requireOrganizationMembership(organizationRepository),
   requireOrganizationAction('treasury:read'),
   async (req: Request, res: Response) => {
     const { organizationId } = req.params;
@@ -436,7 +442,8 @@ router.get(
         network,
         actorWalletAddress: actor,
       });
-      res.json(summary);
+      const membership = res.locals.organizationMembership as { role: OrganizationRole };
+      res.json(projectTreasuryReport(summary, membership.role));
     } catch (err) {
       if (err instanceof Error) {
         if (err.message.includes('not found') || err.message.includes('not a member')) {
@@ -449,6 +456,85 @@ router.get(
         }
       }
       res.status(500).json({ error: 'Failed to compute treasury summary' });
+    }
+  },
+);
+
+router.get(
+  '/:organizationId/audit-events/export',
+  requireOrganizationMembership(organizationRepository, ['OWNER', 'ADMIN']),
+  requireOrganizationAction('audit:export'),
+  async (req: Request, res: Response) => {
+    const principal = getAuthenticatedWallet(req);
+    if (!principal) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+
+    const rawLimit = req.query.limit;
+    const limit = rawLimit === undefined ? 100 : Number(rawLimit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      res.status(400).json({ error: 'limit must be an integer from 1 to 200' });
+      return;
+    }
+    if (req.query.cursor !== undefined && typeof req.query.cursor !== 'string') {
+      res.status(400).json({ error: 'cursor must be a single string value' });
+      return;
+    }
+
+    try {
+      const artifact = await exportOrganizationAuditEvents({
+        organizationId: req.params.organizationId,
+        principal,
+        limit,
+        cursor: req.query.cursor as string | undefined,
+      });
+      res
+        .attachment(`organization-audit-${artifact.exportId}.json`)
+        .json(artifact);
+    } catch (error) {
+      if (error instanceof OrganizationAuditExportError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      logger.error('[Organizations] Audit export failed:', error);
+      res.status(503).json({ error: 'Audit export failed; retry the request' });
+    }
+  },
+);
+
+router.put(
+  '/:organizationId/audit-retention',
+  requireOrganizationMembership(organizationRepository, ['OWNER']),
+  requireOrganizationAction('audit:retention:update'),
+  async (req: Request, res: Response) => {
+    const principal = getAuthenticatedWallet(req);
+    const { retentionDays, legalHold } = req.body ?? {};
+    if (
+      !principal ||
+      typeof retentionDays !== 'number' ||
+      typeof legalHold !== 'boolean'
+    ) {
+      res.status(400).json({
+        error: 'retentionDays (number) and legalHold (boolean) are required',
+      });
+      return;
+    }
+    try {
+      const policy = await updateOrganizationAuditRetention({
+        organizationId: req.params.organizationId,
+        principal,
+        retentionDays,
+        legalHold,
+      });
+      res.json(policy);
+    } catch (error) {
+      if (error instanceof OrganizationAuditExportError) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      logger.error('[Organizations] Audit retention update failed:', error);
+      res.status(503).json({ error: 'Audit retention update failed; retry the request' });
     }
   },
 );

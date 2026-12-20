@@ -268,6 +268,113 @@
           "requestVariables": []
         }
       ]
+    },
+    {
+      "v": 1,
+      "id": "f2a3b4c5-d6e7-8901-fabc-123456789012",
+      "name": "Organizations (audit controls)",
+      "folders": [],
+      "requests": [
+        {
+          "v": "1",
+          "id": "a3b4c5d6-e7f8-9012-abcd-234567890123",
+          "name": "Export organization audit events",
+          "method": "GET",
+          "endpoint": "<<baseUrl>>/v1/organizations/<<organizationId>>/audit-events/export",
+          "params": [
+            { "key": "limit", "value": "100", "active": true },
+            { "key": "cursor", "value": "<<cursor>>", "active": false }
+          ],
+          "headers": [
+            { "key": "Authorization", "value": "Bearer <<authToken>>", "active": true }
+          ],
+          "preRequestScript": "",
+          "testScript": "",
+          "auth": { "authType": "inherit", "authActive": true },
+          "body": { "contentType": null, "body": null },
+          "requestVariables": []
+        },
+        {
+          "v": "1",
+          "id": "b4c5d6e7-f890-1234-bcde-345678901234",
+          "name": "Update organization audit retention",
+          "method": "PUT",
+          "endpoint": "<<baseUrl>>/v1/organizations/<<organizationId>>/audit-retention",
+          "params": [],
+          "headers": [
+            { "key": "Authorization", "value": "Bearer <<authToken>>", "active": true },
+            { "key": "Content-Type", "value": "application/json", "active": true }
+          ],
+          "preRequestScript": "",
+          "testScript": "",
+          "auth": { "authType": "inherit", "authActive": true },
+          "body": {
+            "contentType": "application/json",
+            "body": "{\n  \"retentionDays\": 365,\n  \"legalHold\": true\n}"
+          },
+          "requestVariables": []
+        }
+      ]
+    },
+    {
+      "v": 1,
+      "id": "c5d6e7f8-9012-3456-cdef-456789012345",
+      "name": "Admin (indexer integrity)",
+      "folders": [],
+      "requests": [
+        {
+          "v": "1",
+          "id": "d6e7f890-1234-5678-defa-567890123456",
+          "name": "Create ledger range attestation",
+          "method": "GET",
+          "endpoint": "<<baseUrl>>/v1/admin/indexer/attestations",
+          "params": [
+            { "key": "startLedger", "value": "<<startLedger>>", "active": true },
+            { "key": "endLedger", "value": "<<endLedger>>", "active": true }
+          ],
+          "headers": [
+            { "key": "Authorization", "value": "Bearer <<adminToken>>", "active": true }
+          ],
+          "preRequestScript": "",
+          "testScript": "",
+          "auth": { "authType": "inherit", "authActive": true },
+          "body": { "contentType": null, "body": null },
+          "requestVariables": []
+        },
+        {
+          "v": "1",
+          "id": "e7f89012-3456-7890-efab-678901234567",
+          "name": "Get ledger range attestation",
+          "method": "GET",
+          "endpoint": "<<baseUrl>>/v1/admin/indexer/attestations/<<attestationId>>",
+          "params": [],
+          "headers": [
+            { "key": "Authorization", "value": "Bearer <<adminToken>>", "active": true }
+          ],
+          "preRequestScript": "",
+          "testScript": "",
+          "auth": { "authType": "inherit", "authActive": true },
+          "body": { "contentType": null, "body": null },
+          "requestVariables": []
+        },
+        {
+          "v": "1",
+          "id": "f8901234-5678-9012-fabc-789012345678",
+          "name": "Resolve completeness incident",
+          "method": "POST",
+          "endpoint": "<<baseUrl>>/v1/admin/indexer/completeness-incidents/<<incidentId>>/resolve",
+          "params": [],
+          "headers": [
+            { "key": "Authorization", "value": "Bearer <<adminToken>>", "active": true },
+            { "key": "Content-Type", "value": "application/json", "active": true }
+          ],
+          "preRequestScript": "",
+          "testScript": "",
+          "auth": { "authType": "inherit", "authActive": true },
+          "body": { "contentType": "application/json", "body": "{\n  \"confirm\": true\n}" },
+          "requestVariables": []
+        }
+      ]
     }
   ],
   "requests": [],

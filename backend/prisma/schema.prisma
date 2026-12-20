@@ -252,6 +252,7 @@ model Organization {
 
   members       OrganizationMember[]
   invitations   OrganizationInvitation[]
+  auditRetentionPolicy OrganizationAuditRetentionPolicy?
 
   @@unique([slug, network])
   @@index([network])
@@ -307,4 +308,61 @@ enum OrganizationInvitationStatus {
   ACCEPTED
   REVOKED
   EXPIRED
+}
+
+model AuditEvent {
+  id         String   @id
+  occurredAt DateTime @default(now())
+  actor      String
+  requestId  String?
+  action     String
+  targetType String
+  targetId   String
+  outcome    String
+  before     Json?
+  after      Json?
+  metadata   Json?
+
+  @@index([occurredAt])
+  @@index([targetType, targetId])
+  @@index([actor, occurredAt])
+  @@index([targetType, targetId, occurredAt, id])
+}
+
+model OrganizationAuditRetentionPolicy {
+  organizationId String   @id
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  retentionDays  Int      @default(365)
+  legalHold      Boolean  @default(false)
+  updatedBy      String
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([legalHold])
+}
+
+model LedgerRangeAttestation {
+  id              String   @id
+  startLedger     Int
+  endLedger       Int
+  eventDigest     String
+  payload         Json
+  invalidatedAt   DateTime?
+  createdAt       DateTime @default(now())
+
+  @@index([endLedger, invalidatedAt])
+}
+
+model IndexerCompletenessIncident {
+  id            String   @id
+  eventId       String
+  eventType     String
+  txHash        String
+  ledgerSequence Int
+  discardedBy   String
+  createdAt     DateTime @default(now())
+  resolvedAt    DateTime?
+
+  @@unique([eventId, eventType])
+  @@index([resolvedAt, ledgerSequence])
 }

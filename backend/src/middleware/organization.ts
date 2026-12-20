@@ -21,6 +21,8 @@ export type OrganizationAction =
   | 'member:list'
   | 'role:change'
   | 'treasury:read'
+  | 'audit:export'
+  | 'audit:retention:update'
   | 'network:resolve';
 
 /**
@@ -44,6 +46,8 @@ export const ORG_ROLE_ACTION_MATRIX: Record<OrganizationRole, Set<OrganizationAc
     'member:list',
     'role:change',
     'treasury:read',
+    'audit:export',
+    'audit:retention:update',
     'network:resolve',
   ]),
   ADMIN: new Set([
@@ -55,6 +59,7 @@ export const ORG_ROLE_ACTION_MATRIX: Record<OrganizationRole, Set<OrganizationAc
     'member:list',
     'role:change',
     'treasury:read',
+    'audit:export',
     'network:resolve',
   ]),
   MEMBER: new Set([

@@ -28,6 +28,8 @@ const expected: Record<string, Access> = Object.fromEntries([
   ...['GET /metrics', 'GET /indexer/status', 'POST /indexer/reset', 'POST /indexer/replay',
     'GET /indexer/dead-letter', 'POST /indexer/dead-letter/replay-all',
     'POST /indexer/dead-letter/:id/replay', 'DELETE /indexer/dead-letter/:id',
+    'GET /indexer/attestations', 'GET /indexer/attestations/:attestationId',
+    'POST /indexer/completeness-incidents/:id/resolve',
     'POST /indexer/backfill', 'GET /indexer/backfill', 'GET /indexer/backfill/:id',
     'POST /indexer/backfill/:id/pause', 'POST /indexer/backfill/:id/resume',
     'POST /indexer/backfill/:id/cancel'].map((route) => [`/admin ${route}`, 'platform-admin']),
