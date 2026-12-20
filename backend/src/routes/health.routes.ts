@@ -7,6 +7,7 @@ import { checkRpcHealth } from '../services/sorobanService.js';
 import { sorobanEventWorker } from '../workers/soroban-event-worker.js';
 import { SUPPORTED_VERSIONS, DEFAULT_VERSION } from '../middleware/api-version.middleware.js';
 import { computeChainFreshness } from '../services/freshness.service.js';
+import { getUnresolvedIndexerCompletenessCount } from '../lib/indexer-completeness.js';
 
 const router = Router();
 
@@ -33,11 +34,9 @@ export function resetHealthCache(): void {
  *     tags: [Health]
  *     summary: Detailed health check
  *     description: |
- *       Returns liveness and readiness information. Liveness (200 vs 503) is
- *       determined by DB reachability alone. Indexer lag is reported in the
- *       body for observability but only forces a 503 when the indexer is
- *       actually enabled (`STREAM_CONTRACT_ID` env var set) and its state row
- *       is stale (lag > 60 s), or when recent event-processing failures spike.
+ *       Returns liveness and readiness information. A 503 indicates database
+ *       unavailability, stale enabled-indexer state, a recent processing
+ *       failure spike, or unresolved indexer completeness issues.
  *       Response is cached in-memory for 2 s so consecutive rapid requests do
  *       not re-execute the DB and Redis probes (issue #1511).
  *     responses:
@@ -85,13 +84,25 @@ router.get('/', async (_req: Request, res: Response) => {
 
   const eventCounters = sorobanEventWorker.getEventCounters();
 
+  let unresolvedIndexerIssues = 0;
+  try {
+    unresolvedIndexerIssues = await getUnresolvedIndexerCompletenessCount();
+  } catch {
+    unresolvedIndexerIssues = -1;
+  }
+
   // 503 when: DB is down, OR the indexer is enabled and its state row is stale
-  // (lag > 60), OR recent event-processing failures are spiking. A missing state
-  // row (lag === -1) is a cold-start condition, not a failure.
+  // (lag > 60), recent event-processing failures are spiking, or quarantine
+  // still contains unresolved events. A missing state row (lag === -1) is a
+  // cold-start condition, not a failure.
   const indexerLagDegraded = indexerEnabled && indexerLag > 60;
   const indexerFailureDegraded = indexerEnabled && eventCounters.degraded;
+  const indexerQuarantineDegraded = unresolvedIndexerIssues !== 0;
   const isHealthy =
-    dbStatus === 'connected' && !indexerLagDegraded && !indexerFailureDegraded;
+    dbStatus === 'connected' &&
+    !indexerLagDegraded &&
+    !indexerFailureDegraded &&
+    !indexerQuarantineDegraded;
   const status = isHealthy ? 'ok' : 'degraded';
 
   // Redis is optional, so its status never affects the top-level verdict.
@@ -123,7 +134,9 @@ router.get('/', async (_req: Request, res: Response) => {
     eventsProcessed: eventCounters.eventsProcessed,
     eventsFailed: eventCounters.eventsFailed,
     lastErrorAt: eventCounters.lastErrorAt,
-    indexerDegraded: eventCounters.degraded,
+    indexerDegraded:
+      indexerFailureDegraded || indexerLagDegraded || indexerQuarantineDegraded,
+    unresolvedIndexerIssues,
     indexerLedgerLag:
       networkLedger > 0 ? Math.max(0, networkLedger - (state?.lastLedger ?? 0)) : null,
     chainFreshness,
@@ -137,13 +150,16 @@ router.get('/', async (_req: Request, res: Response) => {
     checks: {
       database: { status: dbStatus === 'connected' ? 'ok' : 'down' },
       indexer: {
-        status: !indexerEnabled
-          ? 'disabled'
-          : indexerFailureDegraded || indexerLagDegraded
+        status: indexerQuarantineDegraded
+          ? 'degraded'
+          : !indexerEnabled
+            ? 'disabled'
+            : indexerFailureDegraded || indexerLagDegraded
             ? 'degraded'
             : 'ok',
         enabled: indexerEnabled,
         lagSeconds: indexerLag === -1 ? null : indexerLag,
+        unresolvedIndexerIssues,
       },
       redis: { status: redisStatus },
       sorobanRpc: { status: sorobanRpcOk ? 'ok' : 'down' },

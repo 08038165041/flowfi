@@ -5,6 +5,7 @@
 
 generator client {
   provider = "prisma-client-js"
+  output   = "../src/generated/prisma"
 }
 
 datasource db {
@@ -12,23 +13,13 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-model Stream {
+model User {
   id              String   @id @default(cuid())
-  sender          String
-  recipient       String
-  token           String
-  amount          String
-  startTime       DateTime
-  endTime         DateTime
-  status          StreamStatus @default(ACTIVE)
+  publicKey       String   @unique
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
-
-  // Relations
   sentStreams     Stream[] @relation("SentStreams")
   receivedStreams Stream[] @relation("ReceivedStreams")
-
-  @@index([publicKey])
 }
 
 // Stream model - mirrors on-chain stream state for fast querying
@@ -49,6 +40,8 @@ model Stream {
   pausedAt          BigInt?   // Unix timestamp when paused
   totalPausedDuration Int     @default(0) // Accumulated paused duration in seconds
   version           Int       @default(0) // Optimistic-concurrency guard for stale stream mutations
+  scheduleId        String?
+  scheduleIndex     Int?
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
@@ -56,6 +49,7 @@ model Stream {
   senderUser        User      @relation("SentStreams", fields: [sender], references: [publicKey])
   recipientUser     User      @relation("ReceivedStreams", fields: [recipient], references: [publicKey])
   events            StreamEvent[]
+  archivedEvents    StreamEventArchive[]
   releasePolicy     StreamReleasePolicy?
 
   @@unique([scheduleId, scheduleIndex])
@@ -205,17 +199,359 @@ model VerifierResult {
 // advanced monotonically (never regressed) by the poll loop; replay/reset are the
 // only operations allowed to rewind it, and they do so under the same lock.
 model IndexerState {
-  id          String   @id @default("singleton")
-  lastLedger  Int      @default(0)
-  lastCursor  String?  // Paging token of the last processed event (for cursor-based pagination)
-  version     Int      @default(0) // Optimistic-concurrency guard; bumped on every write
-  updatedAt   DateTime @updatedAt
+  id              String   @id @default("singleton")
+  lastLedger      Int      @default(0)
+  lastCursor      String?
+  version         Int      @default(0)
+  leaseOwner      String?
+  leaseToken      Int      @default(0)
+  leaseExpiresAt  DateTime?
+  updatedAt       DateTime @updatedAt
 }
 
-// AccountingPeriod model - an immutable reporting period boundary (issue #419).
+// IndexerContractConfig model - per-contract indexing configuration (issue #247).
+//
+// Each row describes one contract deployment the indexer should follow. The
+// network passphrase is part of the identity, so the same contract address
+// deployed on testnet and mainnet are two distinct configurations with fully
+// isolated cursors, event schemas, and network identity. The legacy singleton
+// `IndexerState` row is retained for backward compatibility; when no
+// configuration exists the worker falls back to it.
+model IndexerContractConfig {
+  id                 String   @id @default(uuid())
+  contractAddress    String   // Soroban contract address (C...)
+  networkPassphrase  String   // Stellar network passphrase identifying the network
+  startLedger        Int      @default(0) // Inclusive ledger to begin indexing from
+  lastLedger         Int      @default(0) // Last ledger successfully processed
+  lastCursor         String?  // Paging token of the last processed event for this deployment
+  latestLedger       Int?
+  eventSchemaVersion Int      @default(1) // Version of the event schema this deployment emits
+  enabled            Boolean  @default(true)
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  events             StreamEvent[]
+
+  @@unique([contractAddress, networkPassphrase])
+  @@index([contractAddress, networkPassphrase])
+  @@index([enabled])
+  @@map("indexer_contract_config")
+}
+
+// LedgerCheckpoint model - durable proof of the exact ledger sequence, hash
+// signature, and event count the indexer ingested. Written on every ingestion
+// cycle so the worker can (a) prove the canonical chain still contains what it
+// indexed and (b) roll back deterministically when a fork replaces it.
 //
 // Once a period is CLOSED its close record is never rewritten: totals reported
 // for a closed period are frozen so downstream reconciliation stays
 // reproducible. Late or out-of-order events whose ledg
 
-/* … truncated 72 chars — edit only what you need near the top … */
+  @@index([processedAt])
+  @@index([isReverted, ledgerSequence])
+}
+
+// StreamEvent model - indexer events for tracking all on-chain stream activities
+model StreamEvent {
+  id              String   @id @default(uuid())
+  streamId        BigInt   // Reference to on-chain stream ID (Soroban u64)
+  eventType       String   // EventType: "CREATED", "TOPPED_UP", "WITHDRAWN", "CANCELLED", "COMPLETED", "PAUSED", "RESUMED"
+  amount          String?  // Amount involved in the event (for top-ups, withdrawals)
+  transactionHash String   // Stellar transaction hash
+  ledgerSequence  Int      // Ledger sequence number
+  timestamp       BigInt   // Unix timestamp
+  metadata        String?  // JSON string for additional event data
+  configId        String?  // IndexerContractConfig this event was ingested under (issue #247)
+  eventSchemaVersion Int @default(1) // Decoder version selected for this event's ledger
+  createdAt       DateTime @default(now())
+
+  // Relations
+  stream          Stream   @relation(fields: [streamId], references: [streamId])
+  config          IndexerContractConfig? @relation(fields: [configId], references: [id], onDelete: SetNull)
+
+  @@unique([transactionHash, eventType])
+  @@index([configId])
+  @@index([streamId])
+  @@index([eventType])
+  @@index([streamId, eventType])
+  @@index([timestamp])
+  @@index([transactionHash])
+  @@index([createdAt])
+  @@index([streamId, timestamp])
+  // Canonical ordering index: (streamId, ledgerSequence) gives deterministic
+  // blockchain-ordered event listings. ledger_sequence is the total order on
+  // Stellar — no two events in different ledgers share a sequence number.
+  @@index([streamId, ledgerSequence])
+  // Snapshot index (issue #228): supports ledger-bounded event reads for a
+  // single checkpoint (ledgerSequence <= checkpoint) without a full scan.
+  @@index([ledgerSequence])
+}
+
+model BackfillJob {
+  id             String        @id @default(cuid())
+  name           String?
+  fromLedger     Int
+  toLedger       Int
+  status         BackfillStatus @default(PENDING)
+  currentLedger  Int           @default(0)
+  eventsProcessed Int          @default(0)
+  eventsFailed   Int           @default(0)
+  errorMessage   String?
+  startedAt      DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([status])
+  @@index([fromLedger, toLedger])
+  @@index([createdAt])
+}
+
+model ArchiveBatch {
+  id           String   @id
+  manifestHash String
+  eventCount   Int
+  fromLedger   Int
+  toLedger     Int
+  archivedAt   DateTime @default(now())
+  restoredAt   DateTime?
+
+  @@index([fromLedger, toLedger])
+  @@index([archivedAt])
+}
+
+model StreamEventArchive {
+  id              String
+  archiveBatchId  String
+  streamId        BigInt
+  eventType       String
+  amount          String?
+  transactionHash String
+  ledgerSequence  Int
+  timestamp       BigInt
+  metadata        String?
+  configId        String?
+  isReverted      Boolean  @default(false)
+  createdAt       DateTime @default(now())
+  stream          Stream   @relation(fields: [streamId], references: [streamId], onDelete: Restrict)
+
+  @@id([id, ledgerSequence])
+  @@index([archiveBatchId])
+  @@index([streamId, ledgerSequence])
+  @@index([ledgerSequence])
+  @@index([isReverted, ledgerSequence])
+  @@map("StreamEventArchive")
+}
+
+model RetentionRangeLock {
+  id         String   @id
+  fromLedger Int
+  toLedger   Int
+  scopeType  String
+  scopeId    String
+  expiresAt  DateTime?
+  createdAt  DateTime @default(now())
+
+  @@index([fromLedger, toLedger])
+  @@index([expiresAt])
+}
+
+model ExportJob {
+  id                    String   @id @default(uuid())
+  ownerPublicKey        String
+  status                String
+  format                String
+  options               Json
+  snapshotMaxCreatedAt  DateTime
+  snapshotMaxId         String
+  cursorCreatedAt       DateTime?
+  cursorId              String?
+  rowCount              Int      @default(0)
+  artifact              String?
+  error                 String?
+  expiresAt             DateTime
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@index([ownerPublicKey, createdAt])
+  @@index([status, expiresAt])
+}
+
+model StreamEventIdentity {
+  id              String @id
+  transactionHash String
+  eventType       String
+  ledgerSequence  Int
+
+  @@unique([transactionHash, eventType])
+}
+
+model AuditEvent {
+  id         String   @id
+  occurredAt DateTime @default(now())
+  actor      String
+  requestId  String?
+  action     String
+  targetType String
+  targetId   String
+  outcome    String
+  before     Json?
+  after      Json?
+  metadata   Json?
+
+  @@index([occurredAt])
+  @@index([targetType, targetId])
+  @@index([actor, occurredAt])
+}
+
+enum StreamStatus {
+  ACTIVE
+  COMPLETED
+  CANCELLED
+}
+
+enum BackfillStatus {
+  PENDING
+  RUNNING
+  PAUSED
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+// Organization model - groups wallet-linked members under a shared identity for
+// payroll and subscription workflows (issue #233). Personal wallet ownership and
+// signing authority remain distinct from organization membership: a wallet owns
+// its own key pair and signs on its own behalf; membership only grants the right
+// to act on organization-scoped resources according to a role (issue #234).
+//
+// `network` is part of the organization identity so the same slug cannot be
+// reused across Stellar networks to collide on organization-scoped resources
+// (issue #236).
+model Organization {
+  id            String   @id @default(cuid())
+  name          String
+  slug          String
+  network       String   // Stellar network the organization is scoped to (testnet/mainnet)
+  ownerWalletAddress String
+  description   String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  members       OrganizationMember[]
+  invitations   OrganizationInvitation[]
+  auditRetentionPolicy OrganizationAuditRetentionPolicy?
+
+  @@unique([slug, network])
+  @@index([network])
+  @@index([ownerWalletAddress])
+}
+
+// OrganizationMember model - a wallet's membership within an organization,
+// carrying the role that determines which organization-scoped actions the
+// wallet may perform (issue #234).
+model OrganizationMember {
+  id             String   @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  walletAddress  String
+  role           OrganizationRole @default(MEMBER)
+  invitedBy      String?    // Wallet that issued the invitation, if any
+  joinedAt       DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([organizationId, walletAddress])
+  @@index([organizationId])
+  @@index([walletAddress])
+}
+
+enum OrganizationRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+// OrganizationInvitation model - a pending membership invitation. Invitations
+// are single-use, time-bound, and can be revoked before acceptance (issue #233).
+model OrganizationInvitation {
+  id               String   @id @default(cuid())
+  organizationId   String
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  walletAddress    String   // Wallet the invitation is addressed to
+  role             OrganizationRole @default(MEMBER)
+  token            String   @unique // Single-use acceptance token
+  status           OrganizationInvitationStatus @default(PENDING)
+  expiresAt        DateTime
+  acceptedAt       DateTime?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([organizationId])
+  @@index([walletAddress])
+  @@index([status])
+}
+
+enum OrganizationInvitationStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
+  EXPIRED
+}
+
+model AuditEvent {
+  id         String   @id
+  occurredAt DateTime @default(now())
+  actor      String
+  requestId  String?
+  action     String
+  targetType String
+  targetId   String
+  outcome    String
+  before     Json?
+  after      Json?
+  metadata   Json?
+
+  @@index([occurredAt])
+  @@index([targetType, targetId])
+  @@index([actor, occurredAt])
+  @@index([targetType, targetId, occurredAt, id])
+}
+
+model OrganizationAuditRetentionPolicy {
+  organizationId String   @id
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  retentionDays  Int      @default(365)
+  legalHold      Boolean  @default(false)
+  updatedBy      String
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([legalHold])
+}
+
+model LedgerRangeAttestation {
+  id              String   @id
+  startLedger     Int
+  endLedger       Int
+  eventDigest     String
+  payload         Json
+  invalidatedAt   DateTime?
+  createdAt       DateTime @default(now())
+
+  @@index([endLedger, invalidatedAt])
+}
+
+model IndexerCompletenessIncident {
+  id            String   @id
+  eventId       String
+  eventType     String
+  txHash        String
+  ledgerSequence Int
+  discardedBy   String
+  createdAt     DateTime @default(now())
+  resolvedAt    DateTime?
+
+  @@unique([eventId, eventType])
+  @@index([resolvedAt, ledgerSequence])
+}
