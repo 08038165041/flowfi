@@ -8,6 +8,7 @@ import {
   replayFromLedger,
   previewReset,
   previewReplay,
+  resolveCompletenessIncident,
 } from '../../services/indexerService.js';
 import {
   discardDeadLetterHandler,
@@ -31,6 +32,10 @@ import { sseService } from '../../services/sse.service.js';
 import { cache } from '../../lib/redis.js';
 import logger from '../../logger.js';
 import { sorobanEventWorker } from '../../workers/soroban-event-worker.js';
+import {
+  createLedgerRangeAttestation,
+  getLedgerRangeAttestation,
+} from '../../services/checkpoint.service.js';
 
 const router = Router();
 
@@ -425,6 +430,67 @@ router.get('/indexer/status', async (req: Request, res: Response) => {
     res.json(status);
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch indexer status' });
+  }
+});
+
+router.get('/indexer/attestations', async (req: Request, res: Response) => {
+  const startLedger =
+    typeof req.query.startLedger === 'string' ? Number(req.query.startLedger) : NaN;
+  const endLedger =
+    typeof req.query.endLedger === 'string' ? Number(req.query.endLedger) : NaN;
+  if (!Number.isSafeInteger(startLedger) || !Number.isSafeInteger(endLedger)) {
+    res.status(400).json({ error: 'startLedger and endLedger must be integer query parameters' });
+    return;
+  }
+
+  try {
+    const attestation = await createLedgerRangeAttestation(startLedger, endLedger);
+    res.json(attestation);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Failed to create range attestation';
+    const status = message.startsWith('Ledger range must')
+      ? 400
+      : message.includes('event limit')
+        ? 413
+        : message.startsWith('Cannot attest') ||
+            message.startsWith('Checkpoint') ||
+            message.startsWith('Ledger checkpoints')
+          ? 409
+          : 500;
+    res.status(status).json({ error: message });
+  }
+});
+
+router.get('/indexer/attestations/:attestationId', async (req: Request, res: Response) => {
+  try {
+    const result = await getLedgerRangeAttestation(req.params.attestationId);
+    if (!result) {
+      res.status(404).json({ error: 'Attestation not found' });
+      return;
+    }
+    res.json(result);
+  } catch (error) {
+    logger.error('[Admin] Failed to fetch range attestation:', error);
+    res.status(500).json({ error: 'Failed to fetch range attestation' });
+  }
+});
+
+router.post('/indexer/completeness-incidents/:id/resolve', async (req: Request, res: Response) => {
+  if (req.body?.confirm !== true) {
+    res.status(400).json({ error: 'Resolution requires confirm: true' });
+    return;
+  }
+  try {
+    const result = await resolveCompletenessIncident(req.params.id);
+    res.json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Failed to resolve completeness incident';
+    const status = message.includes('not found')
+      ? 404
+      : message.includes('unresolved') || message.includes('cannot be verified')
+        ? 409
+        : 500;
+    res.status(status).json({ error: message });
   }
 });
 

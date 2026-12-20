@@ -730,84 +730,42 @@ and releases the lease so another replica can take over promptly.
 | `indexer_cursor_ledger` | Current indexed ledger |
 | `indexer_lag_ledgers` | Chain head minus indexed ledger |
 | `indexer_snapshot_stale_total` | Snapshots served while stale |
+## Completeness and unresolved incidents
 
-## 8. Multi-contract scheduling and query-cost diagnostics
+The health endpoint returns 503 while quarantined events or discarded-event
+completeness incidents remain. Discarding a poison event removes it from the
+replay queue but records an incident, so operators cannot make an incomplete
+ledger range appear healthy by discarding the event. After re-indexing the
+event, resolve the incident with
+`POST /v1/admin/indexer/completeness-incidents/:id/resolve` and
+`{"confirm":true}`. The endpoint only resolves an incident if its event is
+present in a non-reverted checkpoint. Until then the incident remains in the
+bounded Prometheus completeness gauge and keeps readiness degraded.
 
-The worker schedules enabled contract configurations in rotating round-robin
-order. It issues no more than one RPC request per configuration per cycle,
-limits concurrent configurations with `INDEXER_MAX_CONCURRENT_CONFIGS`
-(default `4`), and caps total RPC requests per cycle with
-`INDEXER_MAX_REQUESTS_PER_CYCLE` (default `100`). Both values must be positive
-integers. Disabled configurations are not scheduled; network mismatches and
-per-configuration errors do not stop the remaining queue. The next cycle starts
-at the next configuration so a request cap cannot permanently starve later
-contracts.
+## Canonical ledger-range attestations
 
-`flowfi_indexer_config_queue_lag_ms{config_key=...}` reports the latest wait
-before a configuration's poll request started. Queue timing is in-process;
-ledger lag metrics continue to report chain progress.
+Administrators can generate a bounded attestation with
+`GET /v1/admin/indexer/attestations?startLedger=<n>&endLedger=<n>`. Ranges are
+limited to 1,000 ledgers and 100,000 stored events. The response includes the
+ordered checkpoint chain, event digest, event counts, and decoder schema
+versions. The request fails closed when any ledger checkpoint is absent or
+reverted, event counts differ, a per-ledger state root does not match, or parent
+hashes are discontinuous. Because the current worker persists checkpoints for
+event-bearing ledgers, a requested range containing uncheckpointed empty
+ledgers is not attestable.
 
-Cost-budgeted API requests return `X-Query-Cost-Class` and `X-Request-Id`
-headers. Budget rejections include the same stable class and correlation ID in
-the error object. The bounded in-memory diagnostic ring records only the
-normalized route, cost class/units, status, timestamp, and correlation ID; it
-never records SQL, bound values, or request payloads.
+The attestation uses format version 1. Its event digest hashes a JSON
+serialization of events sorted by `(ledgerSequence, transactionHash,
+eventType, id)` and includes the event's identity, stream, amount, timestamp,
+metadata, contract configuration, and decoder version. The checkpoint root
+continues to cover the worker's ingestion fingerprint. Independent software
+can validate the event digest and checkpoint roots using the exported
+`verifyLedgerRangeAttestation` helper and the ordered event data. It must also
+compare the ledger hashes with a trusted canonical Stellar source; the
+attestation is not a signature from the network.
 
-The admin-only `GET /v1/admin/query-diagnostics?limit=100` reads that ring.
-`GET /v1/admin/query-diagnostics/plan?fromLedger=...&toLedger=...` runs an
-allowlisted, parameterized `EXPLAIN (FORMAT JSON)` for event-ledger reads and
-returns the plan only to an admin. Both reads are audited. The plan endpoint
-rejects ranges larger than 100,000 ledgers and does not run `EXPLAIN ANALYZE`.
-The diagnostic ring is process-local and is cleared by a restart.
-
-## 9. Proof-preserving retention and archive partitions
-
-`EVENT_ARCHIVE_RETENTION_LEDGERS` selects ledger-based retention. If unset,
-`EVENT_ARCHIVE_RETENTION_DAYS` is used (default 30 days). Each archival pass
-moves at most `EVENT_ARCHIVE_BATCH_SIZE` records (default 5,000; maximum
-20,000) in a single transaction. It creates a SHA-256 manifest over every
-source field, copies the records into `StreamEventArchive`, then deletes the
-hot rows. A failed copy or delete rolls back the batch. Verify a batch before
-restoring it; restore rejects count or hash mismatches.
-
-`RetentionRangeLock` protects inclusive ledger ranges for `REPLAY`, `DISPUTE`,
-and `EXPORT` scopes. Replay acquires a lock for its replay range; streaming and
-queued exports protect their snapshot ranges (queued-export locks expire with
-the export job). Dispute workflows should call `ArchiveService.protectRange`
-before exposing a range and release the returned lock after the dispute closes.
-Active replay and streaming-export locks have no expiry and are released in a
-`finally` path; a process crash can therefore leave a safe, stale lock that an
-operator must inspect and release after confirming the work is no longer
-active. Queued-export locks expire with the export job. Expiry is a recovery
-bound, not a substitute for releasing completed work.
-
-The archive table is range-partitioned by ledger sequence in one-million-ledger
-bands. A default partition receives values outside provisioned bands. Provision
-the next band before ingestion reaches it:
-
-```sql
-CALL create_stream_event_archive_partition(1000000, 2000000);
-```
-
-The procedure requires exact one-million-ledger alignment and refuses a range
-already populated in the default partition. If a band was missed, leave the
-default partition intact, back up the range, and schedule an explicit
-maintenance-window move before attaching a new partition; do not drop or detach
-the default partition as a shortcut. `StreamEventIdentity` and insert triggers
-preserve the existing global `(transactionHash, eventType)` uniqueness across
-the hot and archived tables, including during restore.
-
-The migration is additive and keeps the hot table online. Roll application
-back by disabling archival and query-plan collection; retain the additive
-tables and identity triggers until all archived rows have been verified and
-restored. Do not drop archive or identity tables as a rollback step. Forward
-repair consists of validating manifests, restoring required ranges, and
-provisioning any missing partition before resuming archival.
-
-Archival is capped at the highest non-reverted checkpoint minus
-`INDEXER_FINALITY_DEPTH` (default 1), even when `archiveOlderThan` is called
-directly. Reorg rollback and archive transactions use the same advisory lock.
-Before rollback, every affected archive batch is manifest-verified and restored
-inside the rollback transaction; archived rows above the safe ledger are then
-marked reverted and excluded from event reads. Any missing or mismatched
-manifest aborts the transaction without changing the cursor.
+Each generated attestation is stored with its payload. A rollback marks all
+attestations whose range intersects a reverted ledger invalid in the same
+database transaction. Check validity with
+`GET /v1/admin/indexer/attestations/:attestationId`; consumers must reject
+records reporting `valid: false`.

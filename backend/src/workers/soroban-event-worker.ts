@@ -22,6 +22,8 @@ import {
 } from "../services/indexerService.js";
 import {
   indexerEventsProcessedTotal,
+  indexerIncompleteBatchesTotal,
+  indexerIncompletePagesTotal,
   indexerPollsTotal,
   indexerConfigQueueLag,
   recordRpcRequest,
@@ -866,6 +868,7 @@ export class SorobanEventWorker {
     let lastCursor: string | null = config.lastCursor;
     let lastLedger: number = config.lastLedger;
     let sawSuccess = false;
+    let pageIncomplete = false;
     const processedByLedger = new Map<
       number,
       Array<{ ledgerSequence: number; transactionHash: string; eventType: string }>
@@ -891,6 +894,7 @@ export class SorobanEventWorker {
       batchStartedAt = Date.now();
 
       const result = await this.persistEventBatch(pending);
+      if (result.quarantined > 0) pageIncomplete = true;
       if (result.processed > 0) {
         sawSuccess = true;
         lastCursor = result.lastCursor ?? lastCursor;
@@ -928,6 +932,10 @@ export class SorobanEventWorker {
         lastLedger = event.ledger;
         indexerEventsProcessedTotal.inc({ eventType, result: "processed" });
       } catch (err) {
+        pageIncomplete = true;
+        this.eventsFailed += 1;
+        this.lastErrorAt = new Date();
+        this.recordOutcome(false);
         indexerEventsProcessedTotal.inc({ eventType, result: "quarantined" });
         recordIndexerRetry("quarantine");
         logger.error(
@@ -949,6 +957,7 @@ export class SorobanEventWorker {
       }
     }
     await flush();
+    if (pageIncomplete) indexerIncompletePagesTotal.inc();
 
     for (const [, ledgerEvents] of processedByLedger) {
       recordIndexerEventsPerLedger(ledgerEvents.length);
@@ -1150,6 +1159,7 @@ export class SorobanEventWorker {
     let lastCursor: string | null = state.lastCursor;
     let lastLedger: number = state.lastLedger;
     let sawSuccess = false;
+    let pageIncomplete = false;
     // Successfully processed events grouped by ledger, for checkpointing.
     const processedByLedger = new Map<
       number,
@@ -1196,6 +1206,7 @@ export class SorobanEventWorker {
       batchStartedAt = Date.now();
 
       const result = await this.persistEventBatch(pending);
+      if (result.quarantined > 0) pageIncomplete = true;
       if (result.processed > 0) {
         sawSuccess = true;
         lastCursor = result.lastCursor ?? lastCursor;
@@ -1236,6 +1247,10 @@ export class SorobanEventWorker {
         lastLedger = event.ledger;
         indexerEventsProcessedTotal.inc({ eventType, result: "processed" });
       } catch (err) {
+        pageIncomplete = true;
+        this.eventsFailed += 1;
+        this.lastErrorAt = new Date();
+        this.recordOutcome(false);
         indexerEventsProcessedTotal.inc({ eventType, result: "quarantined" });
         recordIndexerRetry("quarantine");
         logger.error(
@@ -1261,6 +1276,7 @@ export class SorobanEventWorker {
       }
     }
     await flush();
+    if (pageIncomplete) indexerIncompletePagesTotal.inc();
 
     // Events per ledger for this batch (bounded: one observation per ledger).
     for (const [, ledgerEvents] of processedByLedger) {
@@ -1359,6 +1375,7 @@ export class SorobanEventWorker {
     events: rpc.Api.EventResponse[],
   ): Promise<{
     processed: number;
+    quarantined: number;
     lastCursor: string | null;
     lastLedger: number | null;
     processedEvents: Array<{
@@ -1377,6 +1394,7 @@ export class SorobanEventWorker {
     }> = [];
 
     let attempt = 0;
+    let quarantined = 0;
     let remaining = events;
     while (remaining.length > 0) {
       attempt += 1;
@@ -1441,6 +1459,10 @@ export class SorobanEventWorker {
                 result: "processed",
               });
             } catch (eventErr) {
+              quarantined += 1;
+              this.eventsFailed += 1;
+              this.lastErrorAt = new Date();
+              this.recordOutcome(false);
               indexerEventsProcessedTotal.inc({
                 eventType,
                 result: "quarantined",
@@ -1452,6 +1474,7 @@ export class SorobanEventWorker {
               await quarantineEvent(event, eventErr);
             }
           }
+          if (quarantined > 0) indexerIncompleteBatchesTotal.inc();
           break;
         }
         logger.warn(
@@ -1471,6 +1494,7 @@ export class SorobanEventWorker {
 
     return {
       processed: processedEvents.length,
+      quarantined,
       lastCursor,
       lastLedger,
       processedEvents,
