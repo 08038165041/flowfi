@@ -51,6 +51,7 @@ model Stream {
   events            StreamEvent[]
   archivedEvents    StreamEventArchive[]
   releasePolicy     StreamReleasePolicy?
+  reconstructionAudits StreamReconstructionAudit[]
 
   @@unique([scheduleId, scheduleIndex])
   @@index([sender])
