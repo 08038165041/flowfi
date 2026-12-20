@@ -1,142 +1,209 @@
-import { createHash } from 'crypto';
+/**
+ * Accounting export validation for stream event sequences.
+ *
+ * Before an export batch is finalized, the canonical lifecycle sequence for
+ * each stream must be proven complete against the contract event model.
+ * Unexplained gaps block finalization unless an auditable exception is
+ * recorded. Amounts remain in exact base units until the export boundary.
+ */
 
-export interface StatementRow {
-  id: string;
-  asset: string;
+export type LifecycleEventKind =
+  | 'create'
+  | 'top_up'
+  | 'withdrawal'
+  | 'terminal';
+
+export interface StreamEventRecord {
+  streamId: string;
+  /** Monotonic per-stream sequence number assigned by the indexer. */
+  sequence: number;
+  kind: LifecycleEventKind;
+  /** Exact base-unit amount; never a display/float value. */
   amountBaseUnits: string;
-  timestamp: string;
-  [key: string]: unknown;
+  /** Block timestamp used to distinguish late indexing from real gaps. */
+  indexedAt: number;
 }
 
-export interface StatementManifest {
-  version: 1;
-  rowCount: number;
-  totalsByAsset: Record<string, string>;
-  sourceCheckpoint: string;
-  digest: string;
-  digestAlgorithm: 'sha256';
+export type SequenceGapClassification =
+  | 'missing_create'
+  | 'missing_top_up'
+  | 'missing_withdrawal'
+  | 'duplicated_terminal'
+  | 'unexplained_gap';
+
+export interface SequenceGap {
+  streamId: string;
+  classification: SequenceGapClassification;
+  /** Sequence numbers that are absent or duplicated. */
+  sequences: number[];
+  detail: string;
 }
 
-export interface StatementVerificationResult {
-  valid: boolean;
-  mismatches: Array<{
-    field: 'rowCount' | 'digest' | 'totals';
-    expected: unknown;
-    actual: unknown;
-  }>;
+export interface ExportValidationResult {
+  streamId: string;
+  complete: boolean;
+  gaps: SequenceGap[];
+  /** True when the only issue is ordinary late indexing, not a real gap. */
+  lateIndexingOnly: boolean;
 }
 
-const BASE_UNIT_PATTERN = /^-?\d+$/;
+export interface AuditableException {
+  streamId: string;
+  reason: string;
+  approvedBy: string;
+  approvedAt: number;
+}
 
-function assertBaseUnits(amount: string, rowId: string): void {
-  if (!BASE_UNIT_PATTERN.test(amount)) {
-    throw new Error(
-      `Row ${rowId} amount must be an exact integer string in base units, received: ${amount}`,
-    );
+export interface ExportBatch {
+  batchId: string;
+  events: StreamEventRecord[];
+  exceptions: AuditableException[];
+}
+
+export interface FinalizationDecision {
+  allowed: boolean;
+  blockedStreams: string[];
+  results: ExportValidationResult[];
+}
+
+const REQUIRED_KINDS: LifecycleEventKind[] = [
+  'create',
+  'top_up',
+  'withdrawal',
+  'terminal',
+];
+
+/**
+ * Validate a single stream's event sequence against the canonical lifecycle
+ * model. Gaps are classified separately from unsupported schemas (handled by
+ * the caller) and from ordinary late indexing.
+ */
+export function validateStreamSequence(
+  streamId: string,
+  events: StreamEventRecord[],
+  options: { expectedMaxSequence?: number; lateIndexingWindowMs?: number } = {},
+): ExportValidationResult {
+  const streamEvents = events
+    .filter((e) => e.streamId === streamId)
+    .sort((a, b) => a.sequence - b.sequence);
+
+  const gaps: SequenceGap[] = [];
+  const seenKinds = new Set<LifecycleEventKind>();
+  const seenSequences = new Map<number, number>();
+
+  for (const event of streamEvents) {
+    seenKinds.add(event.kind);
+    seenSequences.set(event.sequence, (seenSequences.get(event.sequence) ?? 0) + 1);
   }
-}
 
-function addBaseUnits(a: string, b: string): string {
-  return (BigInt(a) + BigInt(b)).toString();
-}
-
-function canonicalizeRows(rows: StatementRow[]): string {
-  return JSON.stringify(
-    rows.map((row) => ({
-      id: row.id,
-      asset: row.asset,
-      amountBaseUnits: row.amountBaseUnits,
-      timestamp: row.timestamp,
-    })),
-  );
-}
-
-export function computeStatementDigest(rows: StatementRow[]): string {
-  return createHash('sha256').update(canonicalizeRows(rows)).digest('hex');
-}
-
-export function computeTotalsByAsset(rows: StatementRow[]): Record<string, string> {
-  const totals: Record<string, string> = {};
-  for (const row of rows) {
-    assertBaseUnits(row.amountBaseUnits, row.id);
-    totals[row.asset] = totals[row.asset]
-      ? addBaseUnits(totals[row.asset], row.amountBaseUnits)
-      : row.amountBaseUnits;
-  }
-  return totals;
-}
-
-export function buildStatementManifest(
-  rows: StatementRow[],
-  sourceCheckpoint: string,
-): StatementManifest {
-  const totalsByAsset = computeTotalsByAsset(rows);
-  const digest = computeStatementDigest(rows);
-  return {
-    version: 1,
-    rowCount: rows.length,
-    totalsByAsset,
-    sourceCheckpoint,
-    digest,
-    digestAlgorithm: 'sha256',
-  };
-}
-
-export function validateStatementBeforeDelivery(
-  rows: StatementRow[],
-  manifest: StatementManifest,
-): StatementVerificationResult {
-  const mismatches: StatementVerificationResult['mismatches'] = [];
-
-  if (manifest.rowCount !== rows.length) {
-    mismatches.push({
-      field: 'rowCount',
-      expected: manifest.rowCount,
-      actual: rows.length,
+  // Duplicated terminal events indicate a corrupted or replayed history.
+  const terminalCount = streamEvents.filter((e) => e.kind === 'terminal').length;
+  if (terminalCount > 1) {
+    gaps.push({
+      streamId,
+      classification: 'duplicated_terminal',
+      sequences: streamEvents
+        .filter((e) => e.kind === 'terminal')
+        .map((e) => e.sequence),
+      detail: `Found ${terminalCount} terminal events for stream ${streamId}`,
     });
   }
 
-  const actualDigest = computeStatementDigest(rows);
-  if (manifest.digest !== actualDigest) {
-    mismatches.push({
-      field: 'digest',
-      expected: manifest.digest,
-      actual: actualDigest,
-    });
-  }
-
-  const actualTotals = computeTotalsByAsset(rows);
-  const expectedAssets = Object.keys(manifest.totalsByAsset).sort();
-  const actualAssets = Object.keys(actualTotals).sort();
-  const assetsMatch =
-    expectedAssets.length === actualAssets.length &&
-    expectedAssets.every((asset, i) => asset === actualAssets[i]);
-
-  if (!assetsMatch) {
-    mismatches.push({
-      field: 'totals',
-      expected: manifest.totalsByAsset,
-      actual: actualTotals,
-    });
-  } else {
-    for (const asset of expectedAssets) {
-      if (manifest.totalsByAsset[asset] !== actualTotals[asset]) {
-        mismatches.push({
-          field: 'totals',
-          expected: manifest.totalsByAsset,
-          actual: actualTotals,
-        });
-        break;
-      }
+  // Missing required lifecycle events.
+  for (const kind of REQUIRED_KINDS) {
+    if (!seenKinds.has(kind)) {
+      const classification: SequenceGapClassification =
+        kind === 'create'
+          ? 'missing_create'
+          : kind === 'top_up'
+            ? 'missing_top_up'
+            : kind === 'withdrawal'
+              ? 'missing_withdrawal'
+              : 'unexplained_gap';
+      gaps.push({
+        streamId,
+        classification,
+        sequences: [],
+        detail: `Missing required lifecycle event '${kind}' for stream ${streamId}`,
+      });
     }
   }
 
-  return { valid: mismatches.length === 0, mismatches };
+  // Detect sequence number gaps between observed events.
+  const observed = [...seenSequences.keys()].sort((a, b) => a - b);
+  const missingSequences: number[] = [];
+  for (let i = 1; i < observed.length; i++) {
+    const prev = observed[i - 1];
+    const curr = observed[i];
+    for (let s = prev + 1; s < curr; s++) {
+      missingSequences.push(s);
+    }
+  }
+  if (missingSequences.length > 0) {
+    gaps.push({
+      streamId,
+      classification: 'unexplained_gap',
+      sequences: missingSequences,
+      detail: `Missing sequence numbers ${missingSequences.join(', ')} for stream ${streamId}`,
+    });
+  }
+
+  // Ordinary late indexing: events arrived after the expected window but the
+  // sequence itself is contiguous and complete. This is not a gap.
+  const lateIndexingWindowMs = options.lateIndexingWindowMs ?? 0;
+  const lateIndexingOnly =
+    gaps.length === 0 &&
+    lateIndexingWindowMs > 0 &&
+    streamEvents.some((e) => e.indexedAt > lateIndexingWindowMs);
+
+  return {
+    streamId,
+    complete: gaps.length === 0,
+    gaps,
+    lateIndexingOnly,
+  };
 }
 
-export function verifyStatement(
-  rows: StatementRow[],
-  manifest: StatementManifest,
-): StatementVerificationResult {
-  return validateStatementBeforeDelivery(rows, manifest);
+/**
+ * Validate every stream in an export batch and decide whether finalization is
+ * allowed. A stream with an unexplained gap blocks finalization unless an
+ * auditable exception has been recorded for it.
+ */
+export function validateExportBatch(
+  batch: ExportBatch,
+  options: { expectedMaxSequence?: number; lateIndexingWindowMs?: number } = {},
+): FinalizationDecision {
+  const streamIds = [...new Set(batch.events.map((e) => e.streamId))];
+  const exceptionStreams = new Set(batch.exceptions.map((e) => e.streamId));
+
+  const results: ExportValidationResult[] = [];
+  const blockedStreams: string[] = [];
+
+  for (const streamId of streamIds) {
+    const result = validateStreamSequence(streamId, batch.events, options);
+    results.push(result);
+    if (!result.complete && !exceptionStreams.has(streamId)) {
+      blockedStreams.push(streamId);
+    }
+  }
+
+  return {
+    allowed: blockedStreams.length === 0,
+    blockedStreams,
+    results,
+  };
+}
+
+/**
+ * Record an auditable exception for a stream whose sequence cannot be proven
+ * complete. Exceptions are persisted alongside the batch for review.
+ */
+export function recordAuditableException(
+  batch: ExportBatch,
+  exception: AuditableException,
+): ExportBatch {
+  return {
+    ...batch,
+    exceptions: [...batch.exceptions, exception],
+  };
 }

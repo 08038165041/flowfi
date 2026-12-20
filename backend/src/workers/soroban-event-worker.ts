@@ -3,12 +3,21 @@ import { hostname } from "os";
 import { rpc, xdr, StrKey } from "@stellar/stellar-sdk";
 import { prisma } from "../lib/prisma.js";
 import { recordAuditEvent } from "../services/audit.service.js";
-import { INDEXER_STATE_ID, ensureIndexerState } from "../lib/indexer-state.js";
+import {
+  INDEXER_STATE_ID,
+  ensureIndexerState,
+  writeCursorWithFence,
+} from "../lib/indexer-state.js";
 import {
   loadEnabledIndexerConfigs,
   advanceIndexerConfigCursor,
+  updateIndexerConfigLatestLedger,
   type IndexerContractConfig,
 } from "../lib/indexer-config.js";
+import {
+  selectEventSchemaVersion,
+  type EventSchemaVersion,
+} from "../lib/indexer-contract-config.js";
 import { sseService } from "../services/sse.service.js";
 import {
   publishIndexerLag,
@@ -17,7 +26,10 @@ import {
 } from "../services/indexerService.js";
 import {
   indexerEventsProcessedTotal,
+  indexerIncompleteBatchesTotal,
+  indexerIncompletePagesTotal,
   indexerPollsTotal,
+  indexerConfigQueueLag,
   recordRpcRequest,
   recordIndexerLag,
   recordIndexerEventsPerLedger,
@@ -32,7 +44,6 @@ import {
   renewIndexerLease,
   releaseIndexerLease,
   isLeaseHeld,
-  getHeldFencingToken,
   type IndexerLease,
 } from "../lib/indexer-lease.js";
 import { withSpan } from "../lib/tracing.js";
@@ -129,7 +140,7 @@ export function decodeAddress(val: xdr.ScVal): string {
  * Decode an ScVal Map (a `#[contracttype]` struct) into a plain object keyed
  * by field name with raw ScVal values for further decoding.
  */
-export function decodeMap(val: xdr.ScVal): Record<string, xdr.ScVal> {
+function decodeEventMap(val: xdr.ScVal): Record<string, xdr.ScVal> {
   const result: Record<string, xdr.ScVal> = {};
   const entries = (val as xdr.ScValMap).map;
   if (!entries) return result;
@@ -138,6 +149,32 @@ export function decodeMap(val: xdr.ScVal): Record<string, xdr.ScVal> {
   }
   return result;
 }
+
+export function decodeMap(
+  val: xdr.ScVal,
+  eventSchemaVersion: EventSchemaVersion = 1,
+): Record<string, xdr.ScVal> {
+  switch (eventSchemaVersion) {
+    case 1:
+    case 2:
+      return decodeEventMap(val);
+    default:
+      throw new Error(`Unsupported event schema version: ${eventSchemaVersion}`);
+  }
+}
+
+const EVENT_TYPE_BY_NAME: Record<string, string> = {
+  stream_created: 'CREATED',
+  stream_topped_up: 'TOPPED_UP',
+  tokens_withdrawn: 'WITHDRAWN',
+  stream_paused: 'PAUSED',
+  stream_resumed: 'RESUMED',
+  stream_cancelled: 'CANCELLED',
+  stream_completed: 'COMPLETED',
+  fee_collected: 'FEE_COLLECTED',
+  fee_config_updated: 'FEE_CONFIG_UPDATED',
+  admin_transferred: 'ADMIN_TRANSFERRED',
+};
 
 // ─── Event-processing counters / degraded signal ─────────────────────────────
 
@@ -172,6 +209,10 @@ export class SorobanEventWorker {
   private readonly batchMaxDurationMs: number;
   /** Max attempts for a batch transaction before falling back to per-event. */
   private readonly batchMaxAttempts: number;
+  /** Maximum concurrent configurations sharing the global RPC/DB pool. */
+  private readonly maxConcurrentConfigs: number;
+  /** Maximum getEvents requests this worker may issue in one poll cycle. */
+  private readonly maxRequestsPerCycle: number;
 
   private isRunning = false;
   private pollTimer: NodeJS.Timeout | undefined;
@@ -193,6 +234,8 @@ export class SorobanEventWorker {
   private activeBatch: Promise<void> | null = null;
   /** Promise chain that serializes all `fetchAndProcessEvents` invocations. */
   private batchMutex: Promise<void> = Promise.resolve();
+  /** Starting position for round-robin scheduling when a cycle is budget-capped. */
+  private nextConfigOffset = 0;
 
   /** Lifetime count of events that processed without throwing. */
   private eventsProcessed = 0;
@@ -258,6 +301,23 @@ export class SorobanEventWorker {
         10,
       ) || EVENT_BATCH_MAX_ATTEMPTS_DEFAULT,
     );
+    this.maxConcurrentConfigs = this.readPositiveInteger(
+      process.env.INDEXER_MAX_CONCURRENT_CONFIGS,
+      4,
+    );
+    this.maxRequestsPerCycle = this.readPositiveInteger(
+      process.env.INDEXER_MAX_REQUESTS_PER_CYCLE,
+      100,
+    );
+  }
+
+  private readPositiveInteger(value: string | undefined, fallback: number): number {
+    if (value === undefined) return fallback;
+    const parsed = Number(value);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      throw new Error('Indexer concurrency and request budgets must be positive integers.');
+    }
+    return parsed;
   }
 
   /** Stable owner identity used for lease acquisition (exposed for tests). */
@@ -578,7 +638,7 @@ export class SorobanEventWorker {
    * array (and logs) when the configuration store cannot be read so a
    * transient DB error never halts the worker.
    */
-  private async loadConfigs(): Promise<IndexerContractConfig[]> {
+  private async loadConfigs(): Promise<IndexerContractConfig[] | null> {
     try {
       return await loadEnabledIndexerConfigs();
     } catch (err) {
@@ -586,7 +646,7 @@ export class SorobanEventWorker {
         "[SorobanWorker] Failed to load per-contract indexer configurations:",
         err,
       );
-      return [];
+      return null;
     }
   }
 
@@ -693,6 +753,7 @@ export class SorobanEventWorker {
     // owns an independent cursor, event schema version and network identity.
     const configs = await this.loadConfigs();
 
+    if (configs === null) return;
     if (configs.length === 0) {
       // No per-contract configs: fall back to the legacy single-contract path
       // so existing deployments keep working unchanged.
@@ -700,19 +761,14 @@ export class SorobanEventWorker {
       return;
     }
 
-    for (const config of configs) {
-      // Never advance a cursor without the lease; a concurrent takeover may
-      // have happened while earlier configs were processed.
-      if (!this.leaseHeld || this.fencingToken === null) {
-        logger.warn(
-          "[SorobanWorker] Aborting per-contract poll — indexer lease not held.",
-        );
-        return;
-      }
+    await this.runConfigsFairly(configs, fencingToken);
+  }
 
-      // Skip configs whose network identity does not match this worker's
-      // configured network. Indexing a contract on a different network would
-      // corrupt cursors and event schemas.
+  private async runConfigsFairly(
+    configs: IndexerContractConfig[],
+    fencingToken: number,
+  ): Promise<void> {
+    const eligible = configs.filter((config) => {
       if (
         config.networkPassphrase &&
         config.networkPassphrase !== this.networkPassphrase
@@ -721,19 +777,52 @@ export class SorobanEventWorker {
           `[SorobanWorker] Skipping config ${config.configKey} — network ` +
             `passphrase mismatch (config=${config.networkPassphrase}).`,
         );
-        continue;
+        return false;
       }
+      return true;
+    });
+    const count = Math.min(eligible.length, this.maxRequestsPerCycle);
+    if (count === 0) return;
 
-      try {
-        await this.runConfigPollCycle(config, fencingToken);
-      } catch (err) {
-        // A failure on one config must not stall the others.
-        logger.error(
-          `[SorobanWorker] Poll cycle failed for config ${config.configKey}:`,
-          err,
+    const start = this.nextConfigOffset % eligible.length;
+    const queue = Array.from({ length: count }, (_, index) =>
+      eligible[(start + index) % eligible.length]!,
+    );
+    this.nextConfigOffset = (start + count) % eligible.length;
+    const queuedAt = Date.now();
+    let next = 0;
+
+    const pollNext = async (): Promise<void> => {
+      while (next < queue.length) {
+        if (!this.leaseHeld || this.fencingToken !== fencingToken) {
+          logger.warn(
+            "[SorobanWorker] Aborting per-contract poll — indexer lease not held.",
+          );
+          return;
+        }
+
+        const config = queue[next++]!;
+        indexerConfigQueueLag.set(
+          { config_key: config.configKey },
+          Date.now() - queuedAt,
         );
+        try {
+          await this.runConfigPollCycle(config, fencingToken);
+        } catch (err) {
+          logger.error(
+            `[SorobanWorker] Poll cycle failed for config ${config.configKey}:`,
+            err,
+          );
+        }
       }
-    }
+    };
+
+    await Promise.all(
+      Array.from(
+        { length: Math.min(this.maxConcurrentConfigs, queue.length) },
+        () => pollNext(),
+      ),
+    );
   }
 
   /**
@@ -780,6 +869,20 @@ export class SorobanEventWorker {
     }
 
     const networkLedger = response.latestLedger ?? 0;
+    const leaseStillHeld =
+      response.latestLedger === undefined
+        ? await isLeaseHeld(this.ownerId, fencingToken)
+        : await updateIndexerConfigLatestLedger(
+            config.contractAddress,
+            config.networkPassphrase,
+            networkLedger,
+            this.ownerId,
+            fencingToken,
+          );
+    if (!leaseStillHeld) {
+      this.handleLeaseLoss('fenced config status update');
+      return;
+    }
     recordIndexerLag(Math.max(0, networkLedger - config.lastLedger));
 
     if (response.events.length === 0) {
@@ -796,6 +899,7 @@ export class SorobanEventWorker {
     let lastCursor: string | null = config.lastCursor;
     let lastLedger: number = config.lastLedger;
     let sawSuccess = false;
+    let pageIncomplete = false;
     const processedByLedger = new Map<
       number,
       Array<{ ledgerSequence: number; transactionHash: string; eventType: string }>
@@ -810,6 +914,13 @@ export class SorobanEventWorker {
       if (aIsCreated !== bIsCreated) return aIsCreated - bIsCreated;
       return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
+    const schemaVersionByEventId = new Map<string, EventSchemaVersion>();
+    for (const event of sortedEvents) {
+      schemaVersionByEventId.set(
+        event.id,
+        selectEventSchemaVersion(config.eventSchemaRanges, event.ledger),
+      );
+    }
 
     let batch: rpc.Api.EventResponse[] = [];
     let batchStartedAt = Date.now();
@@ -821,6 +932,7 @@ export class SorobanEventWorker {
       batchStartedAt = Date.now();
 
       const result = await this.persistEventBatch(pending);
+      if (result.quarantined > 0) pageIncomplete = true;
       if (result.processed > 0) {
         sawSuccess = true;
         lastCursor = result.lastCursor ?? lastCursor;
@@ -858,6 +970,10 @@ export class SorobanEventWorker {
         lastLedger = event.ledger;
         indexerEventsProcessedTotal.inc({ eventType, result: "processed" });
       } catch (err) {
+        pageIncomplete = true;
+        this.eventsFailed += 1;
+        this.lastErrorAt = new Date();
+        this.recordOutcome(false);
         indexerEventsProcessedTotal.inc({ eventType, result: "quarantined" });
         recordIndexerRetry("quarantine");
         logger.error(
@@ -879,6 +995,7 @@ export class SorobanEventWorker {
       }
     }
     await flush();
+    if (pageIncomplete) indexerIncompletePagesTotal.inc();
 
     for (const [, ledgerEvents] of processedByLedger) {
       recordIndexerEventsPerLedger(ledgerEvents.length);
@@ -926,11 +1043,13 @@ export class SorobanEventWorker {
     lastLedger: number,
     lastCursor: string | null,
   ): Promise<boolean> {
-    const held = await isLeaseHeld(this.ownerId, fencingToken);
-    if (!held) return false;
-
-    await advanceIndexerConfigCursor(configKey, lastLedger, lastCursor);
-    return true;
+    return advanceIndexerConfigCursor(
+      configKey,
+      lastLedger,
+      lastCursor,
+      this.ownerId,
+      fencingToken,
+    );
   }
 
   /**
@@ -1078,6 +1197,7 @@ export class SorobanEventWorker {
     let lastCursor: string | null = state.lastCursor;
     let lastLedger: number = state.lastLedger;
     let sawSuccess = false;
+    let pageIncomplete = false;
     // Successfully processed events grouped by ledger, for checkpointing.
     const processedByLedger = new Map<
       number,
@@ -1124,6 +1244,7 @@ export class SorobanEventWorker {
       batchStartedAt = Date.now();
 
       const result = await this.persistEventBatch(pending);
+      if (result.quarantined > 0) pageIncomplete = true;
       if (result.processed > 0) {
         sawSuccess = true;
         lastCursor = result.lastCursor ?? lastCursor;
@@ -1164,6 +1285,10 @@ export class SorobanEventWorker {
         lastLedger = event.ledger;
         indexerEventsProcessedTotal.inc({ eventType, result: "processed" });
       } catch (err) {
+        pageIncomplete = true;
+        this.eventsFailed += 1;
+        this.lastErrorAt = new Date();
+        this.recordOutcome(false);
         indexerEventsProcessedTotal.inc({ eventType, result: "quarantined" });
         recordIndexerRetry("quarantine");
         logger.error(
@@ -1189,6 +1314,7 @@ export class SorobanEventWorker {
       }
     }
     await flush();
+    if (pageIncomplete) indexerIncompletePagesTotal.inc();
 
     // Events per ledger for this batch (bounded: one observation per ledger).
     for (const [, ledgerEvents] of processedByLedger) {
@@ -1267,19 +1393,8 @@ export class SorobanEventWorker {
     lastLedger: number,
     lastCursor: string | null,
   ): Promise<boolean> {
-    const held = await isLeaseHeld(this.ownerId, fencingToken);
-    if (!held) return false;
-
-    await prisma.indexerState.upsert({
-      where: { id: INDEXER_STATE_ID },
-      create: {
-        id: INDEXER_STATE_ID,
-        lastLedger,
-        lastCursor,
-      },
-      update: { lastLedger, lastCursor },
-    });
-    return true;
+    const result = await writeCursorWithFence(fencingToken, lastLedger, lastCursor);
+    return result.written;
   }
 
   /**
@@ -1296,8 +1411,11 @@ export class SorobanEventWorker {
    */
   private async persistEventBatch(
     events: rpc.Api.EventResponse[],
+    schemaVersionByEventId?: ReadonlyMap<string, EventSchemaVersion>,
+    configId?: string,
   ): Promise<{
     processed: number;
+    quarantined: number;
     lastCursor: string | null;
     lastLedger: number | null;
     processedEvents: Array<{
@@ -1316,6 +1434,7 @@ export class SorobanEventWorker {
     }> = [];
 
     let attempt = 0;
+    let quarantined = 0;
     let remaining = events;
     while (remaining.length > 0) {
       attempt += 1;
@@ -1323,7 +1442,11 @@ export class SorobanEventWorker {
         await prisma.$transaction(
           async () => {
             for (const event of remaining) {
-              await this.processEvent(event);
+              await this.processEvent(
+                event,
+                schemaVersionByEventId?.get(event.id) ?? 1,
+                configId,
+              );
             }
           },
           { timeout: this.batchMaxDurationMs },
@@ -1365,7 +1488,11 @@ export class SorobanEventWorker {
               ? decodeSymbol(event.topic[0])
               : "unknown";
             try {
-              await this.processEvent(event);
+              await this.processEvent(
+                event,
+                schemaVersionByEventId?.get(event.id) ?? 1,
+                configId,
+              );
               this.eventsProcessed += 1;
               this.recordOutcome(true);
               processedEvents.push({
@@ -1380,6 +1507,10 @@ export class SorobanEventWorker {
                 result: "processed",
               });
             } catch (eventErr) {
+              quarantined += 1;
+              this.eventsFailed += 1;
+              this.lastErrorAt = new Date();
+              this.recordOutcome(false);
               indexerEventsProcessedTotal.inc({
                 eventType,
                 result: "quarantined",
@@ -1391,6 +1522,7 @@ export class SorobanEventWorker {
               await quarantineEvent(event, eventErr);
             }
           }
+          if (quarantined > 0) indexerIncompleteBatchesTotal.inc();
           break;
         }
         logger.warn(
@@ -1410,6 +1542,7 @@ export class SorobanEventWorker {
 
     return {
       processed: processedEvents.length,
+      quarantined,
       lastCursor,
       lastLedger,
       processedEvents,
@@ -1420,23 +1553,34 @@ export class SorobanEventWorker {
    * Dispatch a single contract event to the appropriate handler based on the
    * first topic symbol.
    */
-  public async processEvent(event: rpc.Api.EventResponse): Promise<void> {
+  public async processEvent(
+    event: rpc.Api.EventResponse,
+    eventSchemaVersion: EventSchemaVersion = 1,
+    configId?: string,
+  ): Promise<void> {
     if (!event.topic || event.topic.length < 1) return;
 
     const topic0: xdr.ScVal | undefined = event.topic[0];
     if (!topic0) return;
 
     const eventName = decodeSymbol(topic0);
+    const persistedEventType = EVENT_TYPE_BY_NAME[eventName] ?? eventName.toUpperCase();
 
     if (
       eventName === "fee_config_updated" ||
       eventName === "admin_transferred"
     ) {
       if (eventName === "fee_config_updated") {
-        await this.handleFeeConfigUpdated(event);
+        await this.handleFeeConfigUpdated(event, eventSchemaVersion);
       } else {
-        await this.handleAdminTransferred(event);
+        await this.handleAdminTransferred(event, eventSchemaVersion);
       }
+      await this.persistEventProvenance(
+        event,
+        persistedEventType,
+        eventSchemaVersion,
+        configId,
+      );
       return;
     }
 
@@ -1446,39 +1590,65 @@ export class SorobanEventWorker {
 
     switch (eventName) {
       case "stream_created":
-        await this.handleStreamCreated(event, topic1);
+        await this.handleStreamCreated(event, topic1, eventSchemaVersion);
         break;
       case "stream_topped_up":
-        await this.handleStreamToppedUp(event, topic1);
+        await this.handleStreamToppedUp(event, topic1, eventSchemaVersion);
         break;
       case "tokens_withdrawn":
-        await this.handleTokensWithdrawn(event, topic1);
+        await this.handleTokensWithdrawn(event, topic1, eventSchemaVersion);
         break;
       case "stream_paused":
-        await this.handleStreamPaused(event, topic1);
+        await this.handleStreamPaused(event, topic1, eventSchemaVersion);
         break;
       case "stream_resumed":
-        await this.handleStreamResumed(event, topic1);
+        await this.handleStreamResumed(event, topic1, eventSchemaVersion);
         break;
       case "stream_cancelled":
-        await this.handleStreamCancelled(event, topic1);
+        await this.handleStreamCancelled(event, topic1, eventSchemaVersion);
         break;
       case "stream_completed":
-        await this.handleStreamCompleted(event, topic1);
+        await this.handleStreamCompleted(event, topic1, eventSchemaVersion);
         break;
       case "fee_collected":
-        await this.handleFeeCollected(event, topic1);
+        await this.handleFeeCollected(event, topic1, eventSchemaVersion);
         break;
       default:
         // Unrecognised event — ignore silently.
         break;
     }
+    await this.persistEventProvenance(
+      event,
+      persistedEventType,
+      eventSchemaVersion,
+      configId,
+    );
+  }
+
+  private async persistEventProvenance(
+    event: rpc.Api.EventResponse,
+    eventType: string,
+    eventSchemaVersion: EventSchemaVersion,
+    configId?: string,
+  ): Promise<void> {
+    await prisma.streamEvent.updateMany({
+      where: {
+        transactionHash: event.txHash,
+        eventType,
+        ledgerSequence: event.ledger,
+      },
+      data: {
+        eventSchemaVersion,
+        ...(configId ? { configId } : {}),
+      },
+    });
   }
 
   private async handleFeeConfigUpdated(
     event: rpc.Api.EventResponse,
+    eventSchemaVersion: EventSchemaVersion,
   ): Promise<void> {
-    const body = decodeMap(event.value);
+    const body = decodeMap(event.value, eventSchemaVersion);
 
     if (
       !body["admin"] ||
@@ -1553,8 +1723,9 @@ export class SorobanEventWorker {
 
   private async handleAdminTransferred(
     event: rpc.Api.EventResponse,
+    eventSchemaVersion: EventSchemaVersion,
   ): Promise<void> {
-    const body = decodeMap(event.value);
+    const body = decodeMap(event.value, eventSchemaVersion);
 
     if (!body["previous_admin"] || !body["new_admin"]) {
       throw new Error("AdminTransferred: missing body fields");
@@ -1607,9 +1778,10 @@ export class SorobanEventWorker {
   private async handleStreamCreated(
     event: rpc.Api.EventResponse,
     streamIdTopic: xdr.ScVal,
+    eventSchemaVersion: EventSchemaVersion,
   ): Promise<void> {
     const streamId = decodeU64(streamIdTopic);
-    const body = decodeMap(event.value);
+    const body = decodeMap(event.value, eventSchemaVersion);
 
     if (
       !body["sender"] ||
@@ -1736,9 +1908,10 @@ export class SorobanEventWorker {
   private async handleStreamToppedUp(
     event: rpc.Api.EventResponse,
     streamIdTopic: xdr.ScVal,
+    eventSchemaVersion: EventSchemaVersion,
   ): Promise<void> {
     const streamId = decodeU64(streamIdTopic);
-    const body = decodeMap(event.value);
+    const body = decodeMap(event.value, eventSchemaVersion);
 
     if (!body["amount"] || !body["new_deposited_amount"]) {
       throw new Error(`StreamToppedUp #${streamId}: missing body fields`);
@@ -1834,9 +2007,10 @@ export class SorobanEventWorker {
   private async handleTokensWithdrawn(
     event: rpc.Api.EventResponse,
     streamIdTopic: xdr.ScVal,
+    eventSchemaVersion: EventSchemaVersion,
   ): Promise<void> {
     const streamId = decodeU64(streamIdTopic);
-    const body = decodeMap(event.value);
+    const body = decodeMap(event.value, eventSchemaVersion);
 
     if (!body["recipient"] || !body["amount"] || !body["timestamp"]) {
       throw new Error(`TokensWithdrawn #${streamId}: missing body fields`);
@@ -1923,9 +2097,10 @@ export class SorobanEventWorker {
   private async handleStreamCancelled(
     event: rpc.Api.EventResponse,
     streamIdTopic: xdr.ScVal,
+    eventSchemaVersion: EventSchemaVersion,
   ): Promise<void> {
     const streamId = decodeU64(streamIdTopic);
-    const body = decodeMap(event.value);
+    const body = decodeMap(event.value, eventSchemaVersion);
 
     if (!body["amount_withdrawn"] || !body["refunded_amount"]) {
       throw new Error(`StreamCancelled #${streamId}: missing body fields`);
@@ -2006,9 +2181,10 @@ export class SorobanEventWorker {
   private async handleStreamCompleted(
     event: rpc.Api.EventResponse,
     streamIdTopic: xdr.ScVal,
+    eventSchemaVersion: EventSchemaVersion,
   ): Promise<void> {
     const streamId = decodeU64(streamIdTopic);
-    const body = decodeMap(event.value);
+    const body = decodeMap(event.value, eventSchemaVersion);
 
     if (!body["recipient"] || !body["total_withdrawn"]) {
       throw new Error(`StreamCompleted #${streamId}: missing body fields`);
@@ -2089,9 +2265,10 @@ export class SorobanEventWorker {
   private async handleFeeCollected(
     event: rpc.Api.EventResponse,
     streamIdTopic: xdr.ScVal,
+    eventSchemaVersion: EventSchemaVersion,
   ): Promise<void> {
     const streamId = decodeU64(streamIdTopic);
-    const body = decodeMap(event.value);
+    const body = decodeMap(event.value, eventSchemaVersion);
 
     if (!body["treasury"] || !body["fee_amount"] || !body["token"]) {
       throw new Error(`FeeCollected #${streamId}: missing body fields`);
@@ -2166,9 +2343,10 @@ export class SorobanEventWorker {
   private async handleStreamPaused(
     event: rpc.Api.EventResponse,
     streamIdTopic: xdr.ScVal,
+    eventSchemaVersion: EventSchemaVersion,
   ): Promise<void> {
     const streamId = decodeU64(streamIdTopic);
-    const body = decodeMap(event.value);
+    const body = decodeMap(event.value, eventSchemaVersion);
 
     if (!body["sender"] || !body["paused_at"]) {
       throw new Error(`StreamPaused #${streamId}: missing body fields`);
@@ -2248,9 +2426,10 @@ export class SorobanEventWorker {
   private async handleStreamResumed(
     event: rpc.Api.EventResponse,
     streamIdTopic: xdr.ScVal,
+    eventSchemaVersion: EventSchemaVersion,
   ): Promise<void> {
     const streamId = decodeU64(streamIdTopic);
-    const body = decodeMap(event.value);
+    const body = decodeMap(event.value, eventSchemaVersion);
 
     if (!body["sender"] || !body["new_end_time"]) {
       throw new Error(`StreamResumed #${streamId}: missing body fields`);

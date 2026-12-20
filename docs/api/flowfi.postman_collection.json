@@ -228,7 +228,7 @@
                 { "key": "at", "value": "", "description": "Optional Unix timestamp to calculate claimable at a specific time.", "disabled": true }
               ]
             },
-            "description": "Calculate the actionable claimable amount for a stream. Supports caching."
+            "description": "Calculate the actionable claimable amount for a stream. The response includes the calculation version, rate and elapsed time, accrued and remaining base-unit amounts, cap status, and indexer freshness metadata when available. Live chain results may omit the calculation trace."
           },
           "response": [
             {
@@ -237,7 +237,7 @@
               "code": 200,
               "_postman_previewlanguage": "json",
               "header": [{ "key": "Content-Type", "value": "application/json; charset=utf-8" }],
-              "body": "{\n  \"streamId\": 1,\n  \"claimableAmount\": \"5000\",\n  \"actionable\": true,\n  \"calculatedAt\": \"2024-02-21T14:30:00.000Z\",\n  \"cached\": false\n}"
+              "body": "{\n  \"streamId\": 1,\n  \"claimableAmount\": \"5000\",\n  \"actionable\": true,\n  \"calculatedAt\": 1708533000,\n  \"calculation\": {\n    \"version\": \"soroban-claimable-v1\",\n    \"ratePerSecond\": \"5\",\n    \"effectiveElapsedSeconds\": \"1000\",\n    \"streamedBaseUnits\": \"5000\",\n    \"remainingCapBaseUnits\": \"9000\",\n    \"rawClaimableBaseUnits\": \"5000\",\n    \"actionableBaseUnits\": \"5000\",\n    \"capped\": false\n  },\n  \"freshness\": {\n    \"source\": \"indexer\",\n    \"verifiedCheckpointLedger\": 12345,\n    \"indexedLedger\": 12345,\n    \"finality\": \"verified\"\n  },\n  \"cached\": false\n}"
             }
           ]
         },
@@ -338,6 +338,68 @@
               "path": ["v1", "streams", "{{streamId}}", "top-up"]
             },
             "description": "Add additional funds to an existing active stream. Only the original sender can top up."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Organizations",
+      "description": "Wallet-authenticated organization workspace and role management. All endpoints are prefixed with `/v1/organizations`.",
+      "item": [
+        {
+          "name": "Get current organization workspace",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{authToken}}" },
+              { "key": "X-Stellar-Network", "value": "testnet" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/organizations/current",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "organizations", "current"]
+            },
+            "description": "Returns the authenticated wallet's first organization workspace on the selected network."
+          },
+          "response": []
+        },
+        {
+          "name": "Get organization role matrix",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{authToken}}" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/organizations/role-matrix",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "organizations", "role-matrix"]
+            },
+            "description": "Returns the server-authoritative versioned role/action matrix used to explain role changes."
+          },
+          "response": []
+        },
+        {
+          "name": "Change member role",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{authToken}}" },
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-Stellar-Network", "value": "testnet" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"role\": \"ADMIN\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/organizations/{{organizationId}}/members/{{memberWalletAddress}}/role",
+              "host": ["{{baseUrl}}"],
+              "path": ["v1", "organizations", "{{organizationId}}", "members", "{{memberWalletAddress}}", "role"]
+            },
+            "description": "Changes a member role after an informational impact review. The server enforces authorization and prevents demoting the last owner."
           },
           "response": []
         }
@@ -531,6 +593,115 @@
               "_postman_previewlanguage": "json",
               "header": [{ "key": "Content-Type", "value": "application/json; charset=utf-8" }],
               "body": "{\n  \"activeConnections\": 3,\n  \"timestamp\": \"2024-02-21T14:30:00.000Z\"\n}"
+            }
+          ]
+        },
+        {
+          "name": "Organizations (audit controls)",
+          "description": "Organization audit endpoints. Requests require an authenticated wallet; audit export is OWNER/ADMIN and retention changes are OWNER-only.",
+          "item": [
+            {
+              "name": "Export organization audit events",
+              "request": {
+                "method": "GET",
+                "header": [
+                  { "key": "Authorization", "value": "Bearer {{authToken}}" }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/organizations/{{organizationId}}/audit-events/export?limit=100",
+                  "host": ["{{baseUrl}}"],
+                  "path": ["v1", "organizations", "{{organizationId}}", "audit-events", "export"],
+                  "query": [{ "key": "limit", "value": "100" }]
+                },
+                "description": "Downloads one signed-cursor page of organization audit events. OWNER/ADMIN only. Add the returned `nextCursor` as the `cursor` query parameter to continue."
+              },
+              "response": []
+            },
+            {
+              "name": "Update organization audit retention",
+              "request": {
+                "method": "PUT",
+                "header": [
+                  { "key": "Authorization", "value": "Bearer {{authToken}}" },
+                  { "key": "Content-Type", "value": "application/json" }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"retentionDays\": 365,\n  \"legalHold\": true\n}",
+                  "options": { "raw": { "language": "json" } }
+                },
+                "url": {
+                  "raw": "{{baseUrl}}/v1/organizations/{{organizationId}}/audit-retention",
+                  "host": ["{{baseUrl}}"],
+                  "path": ["v1", "organizations", "{{organizationId}}", "audit-retention"]
+                },
+                "description": "OWNER-only. Legal hold prevents expiration cleanup while enabled."
+              },
+              "response": []
+            }
+          ]
+        },
+        {
+          "name": "Admin (indexer integrity)",
+          "description": "Platform-admin endpoints for ledger attestations and completeness incidents.",
+          "item": [
+            {
+              "name": "Create ledger range attestation",
+              "request": {
+                "method": "GET",
+                "header": [
+                  { "key": "Authorization", "value": "Bearer {{adminToken}}" }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/admin/indexer/attestations?startLedger={{startLedger}}&endLedger={{endLedger}}",
+                  "host": ["{{baseUrl}}"],
+                  "path": ["v1", "admin", "indexer", "attestations"],
+                  "query": [
+                    { "key": "startLedger", "value": "{{startLedger}}" },
+                    { "key": "endLedger", "value": "{{endLedger}}" }
+                  ]
+                },
+                "description": "Creates an attestation for a contiguous canonical ledger range with complete checkpoints."
+              },
+              "response": []
+            },
+            {
+              "name": "Get ledger range attestation",
+              "request": {
+                "method": "GET",
+                "header": [
+                  { "key": "Authorization", "value": "Bearer {{adminToken}}" }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/v1/admin/indexer/attestations/{{attestationId}}",
+                  "host": ["{{baseUrl}}"],
+                  "path": ["v1", "admin", "indexer", "attestations", "{{attestationId}}"]
+                },
+                "description": "Returns the saved attestation and whether a later rollback invalidated it."
+              },
+              "response": []
+            },
+            {
+              "name": "Resolve completeness incident",
+              "request": {
+                "method": "POST",
+                "header": [
+                  { "key": "Authorization", "value": "Bearer {{adminToken}}" },
+                  { "key": "Content-Type", "value": "application/json" }
+                ],
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"confirm\": true\n}",
+                  "options": { "raw": { "language": "json" } }
+                },
+                "url": {
+                  "raw": "{{baseUrl}}/v1/admin/indexer/completeness-incidents/{{incidentId}}/resolve",
+                  "host": ["{{baseUrl}}"],
+                  "path": ["v1", "admin", "indexer", "completeness-incidents", "{{incidentId}}", "resolve"]
+                },
+                "description": "Resolves an incident only after its event is present in a canonical checkpoint."
+              },
+              "response": []
             }
           ]
         }
