@@ -51,3 +51,14 @@ export {
 } from './retry.js';
 export type { PollRetryOptions } from './retry.js';
 export * from './stream-store.js';
+export {
+  IDEMPOTENCY_KEY_HEADER,
+  canonicalizeCommandPayload,
+  computePayloadFingerprint,
+  createIdempotencyMetadata,
+  buildIdempotencyHeaders,
+} from './idempotency.js';
+export type {
+  IdempotencyMetadata,
+  CreateIdempotencyMetadataInput,
+} from './idempotency.js';

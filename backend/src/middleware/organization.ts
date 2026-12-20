@@ -19,8 +19,11 @@ export type OrganizationAction =
   | 'member:accept'
   | 'member:remove'
   | 'member:list'
+  | 'invitation:revoke'
   | 'role:change'
   | 'treasury:read'
+  | 'audit:export'
+  | 'audit:retention:update'
   | 'network:resolve';
 
 /**
@@ -42,8 +45,11 @@ export const ORG_ROLE_ACTION_MATRIX: Record<OrganizationRole, Set<OrganizationAc
     'member:accept',
     'member:remove',
     'member:list',
+    'invitation:revoke',
     'role:change',
     'treasury:read',
+    'audit:export',
+    'audit:retention:update',
     'network:resolve',
   ]),
   ADMIN: new Set([
@@ -53,8 +59,10 @@ export const ORG_ROLE_ACTION_MATRIX: Record<OrganizationRole, Set<OrganizationAc
     'member:accept',
     'member:remove',
     'member:list',
+    'invitation:revoke',
     'role:change',
     'treasury:read',
+    'audit:export',
     'network:resolve',
   ]),
   MEMBER: new Set([
