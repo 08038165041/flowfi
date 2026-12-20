@@ -246,12 +246,16 @@ model IndexerContractConfig {
 // for a closed period are frozen so downstream reconciliation stays
 // reproducible. Late or out-of-order events whose ledg
 
-  @@index([processedAt])
-  @@index([isReverted, ledgerSequence])
-}
-
-// StreamEvent model - indexer events for tracking all on-chain stream activities
-model StreamEvent {
+// AccountingExportEvidence model - append-only approval evidence bundle bound
+// to a finalized accounting export run (issue #430).
+//
+// Each row captures the immutable record of who reviewed a finalized export,
+// which validations passed, and which exceptions were accepted. Rows are
+// append-only: the application layer must never update or delete them, and
+// `runId` + `sequence` is unique so evidence entries are ordered and cannot be
+// silently rewritten. Signing secrets are never persisted here; only public
+// reviewer identities and non-secret digests are stored.
+model AccountingExportEvidence {
   id              String   @id @default(uuid())
   streamId        BigInt   // Reference to on-chain stream ID (Soroban u64)
   eventType       String   // EventType: "CREATED", "TOPPED_UP", "WITHDRAWN", "CANCELLED", "COMPLETED", "PAUSED", "RESUMED"
@@ -264,17 +268,9 @@ model StreamEvent {
   eventSchemaVersion Int @default(1) // Decoder version selected for this event's ledger
   createdAt       DateTime @default(now())
 
-  // Relations
-  stream          Stream   @relation(fields: [streamId], references: [streamId])
-  config          IndexerContractConfig? @relation(fields: [configId], references: [id], onDelete: SetNull)
-
-  @@unique([transactionHash, eventType])
-  @@index([configId])
-  @@index([streamId])
-  @@index([eventType])
-  @@index([streamId, eventType])
-  @@index([timestamp])
-  @@index([transactionHash])
+  @@unique([runId, sequence])
+  @@index([runId])
+  @@index([kind])
   @@index([createdAt])
   @@index([streamId, timestamp])
   // Canonical ordering index: (streamId, ledgerSequence) gives deterministic
