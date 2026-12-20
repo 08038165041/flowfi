@@ -239,10 +239,8 @@ model IndexerContractConfig {
   @@map("indexer_contract_config")
 }
 
-// LedgerCheckpoint model - durable proof of the exact ledger sequence, hash
-// signature, and event count the indexer ingested. Written on every ingestion
-// cycle so the worker can (a) prove the canonical chain still contains what it
-// indexed and (b) roll back deterministically when a fork replaces it.
+// IndexerReplayJob model - durable state for a bounded, per-network replay job
+// (issue #435).
 //
 // Once a period is CLOSED its close record is never rewritten: totals reported
 // for a closed period are frozen so downstream reconciliation stays
@@ -490,13 +488,9 @@ model OrganizationInvitation {
   @@index([organizationId])
   @@index([walletAddress])
   @@index([status])
-}
-
-enum OrganizationInvitationStatus {
-  PENDING
-  ACCEPTED
-  REVOKED
-  EXPIRED
+  @@index([contractAddress, networkPassphrase])
+  @@index([affectedRangeStart, affectedRangeEnd])
+  @@index([ledger])
 }
 
 model AuditEvent {
