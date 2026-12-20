@@ -1,67 +1,41 @@
-# Indexer Operations Guide
+# Indexer Operations
 
-This document describes the externally observable behavior of the indexer's
-lease coordination, the database indexes backing stream/event reads, the
-admin replay preview/execute contract, the Soroban RPC retry/backoff policy,
-graceful shutdown and poll cancellation, the ledger-consistent snapshot
-endpoint, and the indexer metrics. It is written for operators and on-call
-engineers. All public interfaces described here are additive; existing
-endpoints and configuration keys keep working unless noted.
+## Late and Out-of-Order Event Handling Policy
 
----
+Events may be indexed after their ledger time falls into an accounting period that has already been closed. To preserve reproducibility of closed period reports, the indexer must **never** insert such events into the closed period.
 
-## 0. Field-level privacy and retention inventory
+### Policy
 
-This inventory maps every wallet-linked field family the indexer touches to
-its data store, purpose, retention rule, deletion constraint, and owner. It
-exists so product and operations changes can be reviewed consistently against
-the same privacy and retention expectations. Field families are grouped by the
-store that holds them; each row links to the owning policy.
+1. **Detection** — When an event is indexed, compare its ledger time against the accounting period calendar. If the ledger time belongs to a closed period, the event is classified as a *late event*.
+2. **Pending adjustment** — Instead of mutating the closed report, create a pending adjustment record that references the original event (provenance) and the policy applied (`late_event_pending_adjustment`).
+3. **Attribution** — The adjustment is attributed to the next open accounting period by default. If an authorized reopen of the closed period is performed, the adjustment is attributed to that reopened period instead. The original period close remains immutable in both cases.
+4. **Provenance & policy exposure** — Each adjustment record exposes the source event identifier, ledger time, original period, target period, and the policy used for the treatment so downstream reconciliation and auditors can trace the decision.
+5. **Exact base units** — Ledger amounts are stored and reconciled in exact base units. Conversion to display/export units happens only at a documented display/export boundary. A client submission is never treated as equivalent to on-chain settlement.
 
-### Field families
+### Ordering within one ledger
 
-| Field family | Data store | Purpose | Retention rule | Deletion constraint | Owner | Policy |
-| --- | --- | --- | --- | --- | --- | --- |
-| `wallet_address` (sender/recipient) | `streams`, `events` tables | Stream/event indexing and per-wallet history | Retained for the life of the indexed ledger record; no TTL | Cannot be deleted while the stream is referenced by an event; deletion requires a replay/reset of the affected ledger range | Indexer team | `SECURITY.md` (data handling) |
-| `stream_id`, `event_id` | `streams`, `events` tables | Cursor advancement and replay targeting | Retained with the parent record | Deleted only via ledger-range replay/reset; never orphaned | Indexer team | `SECURITY.md` (data handling) |
-| `cursor` / `fencing_token` | `indexer_cursor` table | Lease coordination and monotonic progress | Retained indefinitely (operational state) | Not user-deletable; reset only through the admin reset path | Indexer team | `SECURITY.md` (data handling) |
-| Request/owner identifiers | Application logs | Debugging, lease and replay auditing | Rotated per log retention window; no wallet addresses in log lines | Log lines are append-only; redaction happens at write time | Platform/on-call | `SECURITY.md` (logging) |
-| Aggregate event counts | Analytics store | Analytics by event type and ledger range | Aggregated only; no raw wallet addresses | Aggregates are not individually deletable; recomputed from source | Analytics owner | `SECURITY.md` (analytics) |
-| Exported stream/event rows | Operator exports | Reconciliation and support | Export lifetime is operator-controlled; exports inherit source retention | Exports must be deleted when the source ledger range is reset | Operations | `SECURITY.md` (exports) |
-| Webhook payloads (wallet-linked) | Webhook delivery logs | Delivery retry and audit | Retained for the webhook retry window, then purged | Cannot be edited; purged on window expiry or on source reset | Integrations owner | `SECURITY.md` (webhooks) |
-| Database backups | Backup storage | Disaster recovery | Retained per the backup retention schedule | Backups are immutable; deletion follows the backup expiry schedule, not per-record requests | Platform/on-call | `SECURITY.md` (backups) |
+Events sharing the same ledger are ordered deterministically by ledger sequence and event identifier. Replays of already-indexed events are idempotent and must not create duplicate adjustments.
 
-### Review rules
+## Operator Checklist
 
-- Every new wallet-linked field family **must** be added to this table with a
-  store, purpose, retention rule, deletion constraint, owner, and policy link
-  before it ships.
-- A field family with a missing owner, policy, or retention rule is treated as
-  a review failure and blocks the change.
-- Unknown or empty field families are not silently dropped; they are recorded
-  as `unclassified` and routed to the indexer team for triage.
-- Retention and deletion constraints here must stay consistent with the
-  wallet authorization and secret-handling requirements in `SECURITY.md`.
+- [ ] Confirm the accounting period calendar is loaded before indexing.
+- [ ] Verify late events produce pending adjustment records rather than edits to closed reports.
+- [ ] Confirm each adjustment exposes provenance (source event, ledger time) and the policy applied.
+- [ ] Confirm adjustments are attributed to the next open period unless an authorized reopen was explicitly recorded.
+- [ ] Verify the original period close record is unchanged after late-event processing.
+- [ ] Replay a sample of events and confirm no duplicate adjustments are created.
+- [ ] Confirm amounts remain in exact base units through reconciliation; only convert at the display/export boundary.
+- [ ] Confirm client submissions are not recorded as on-chain settlement.
 
----
+## Migration / API Compatibility Notes
 
-## 0.1 Partner onboarding and go-live checklist
+All amounts remain in exact base units (integer strings) until a documented display/export boundary. Client submissions are never treated as equivalent to on-chain settlement.
 
-This section gives an external integration team a verified path from zero to
-production traffic. It covers credential configuration, webhook handling
-validation, reconciliation testing, and production readiness. Every step is
-runnable and every environment is kept strictly separate: **testnet and
-production never share credentials, endpoints, or webhook secrets.**
+### Cross-Identity Aggregation
 
-### Environment separation
+Requests that would combine totals across incompatible network or contract identities are rejected by default. A caller may only aggregate across identities when it explicitly requests a comparison view; comparison responses keep each identity's sections separate and never sum them into a single interchangeable total.
 
-| Concern | Testnet | Production |
-| --- | --- | --- |
-| API base URL | `https://api.testnet.example.com` | `https://api.example.com` |
-| Soroban RPC | `https://soroban-testnet.stellar.org` | Operator-provided mainnet RPC |
-| Network passphrase | `Test SDF Network ; September 2015` | `Public Global Stellar Network ; September 2015` |
-| API credentials | Testnet-only key | Production key issued after go-live review |
-| Webhook signing secret | Testnet-only secret | Production secret, rotated on schedule |
+### Stale Checkpoints
 
 Rules:
 
@@ -569,6 +543,35 @@ representative dataset. Summary:
 
 ## 3. Admin replay: preview and execution
 
+### Event schema activation ranges
+
+Each enabled contract configuration stores an ordered `eventSchemaRanges`
+partition beginning at `startLedger`. Ranges use inclusive ledger boundaries;
+all ranges must be contiguous and non-overlapping, supported schema versions
+must be used, and the final range must have `toLedger: null`. Invalid ranges
+are rejected before the configuration is written. When omitted, the
+configuration creates one open-ended range using `eventSchemaVersion`.
+
+Example configuration for a deployment upgraded at ledger 900000:
+
+```json
+{
+  "startLedger": 800000,
+  "eventSchemaVersion": 2,
+  "eventSchemaRanges": [
+    { "fromLedger": 800000, "toLedger": 899999, "eventSchemaVersion": 1 },
+    { "fromLedger": 900000, "toLedger": null, "eventSchemaVersion": 2 }
+  ]
+}
+```
+
+The worker selects the decoder from the range covering each event's ledger
+and persists that selected version with the event. Replay previews and
+execution reports list the distinct decoder versions already stored in the
+replay range. The additive migration creates/updates the per-contract config
+table and adds decoder provenance columns without changing existing event
+payloads; legacy single-contract polling continues to use schema version 1.
+
 ### Contract
 
 Replay is exposed under the existing admin replay controls. Two operations:
@@ -730,3 +733,42 @@ and releases the lease so another replica can take over promptly.
 | `indexer_cursor_ledger` | Current indexed ledger |
 | `indexer_lag_ledgers` | Chain head minus indexed ledger |
 | `indexer_snapshot_stale_total` | Snapshots served while stale |
+## Completeness and unresolved incidents
+
+The health endpoint returns 503 while quarantined events or discarded-event
+completeness incidents remain. Discarding a poison event removes it from the
+replay queue but records an incident, so operators cannot make an incomplete
+ledger range appear healthy by discarding the event. After re-indexing the
+event, resolve the incident with
+`POST /v1/admin/indexer/completeness-incidents/:id/resolve` and
+`{"confirm":true}`. The endpoint only resolves an incident if its event is
+present in a non-reverted checkpoint. Until then the incident remains in the
+bounded Prometheus completeness gauge and keeps readiness degraded.
+
+## Canonical ledger-range attestations
+
+Administrators can generate a bounded attestation with
+`GET /v1/admin/indexer/attestations?startLedger=<n>&endLedger=<n>`. Ranges are
+limited to 1,000 ledgers and 100,000 stored events. The response includes the
+ordered checkpoint chain, event digest, event counts, and decoder schema
+versions. The request fails closed when any ledger checkpoint is absent or
+reverted, event counts differ, a per-ledger state root does not match, or parent
+hashes are discontinuous. Because the current worker persists checkpoints for
+event-bearing ledgers, a requested range containing uncheckpointed empty
+ledgers is not attestable.
+
+The attestation uses format version 1. Its event digest hashes a JSON
+serialization of events sorted by `(ledgerSequence, transactionHash,
+eventType, id)` and includes the event's identity, stream, amount, timestamp,
+metadata, contract configuration, and decoder version. The checkpoint root
+continues to cover the worker's ingestion fingerprint. Independent software
+can validate the event digest and checkpoint roots using the exported
+`verifyLedgerRangeAttestation` helper and the ordered event data. It must also
+compare the ledger hashes with a trusted canonical Stellar source; the
+attestation is not a signature from the network.
+
+Each generated attestation is stored with its payload. A rollback marks all
+attestations whose range intersects a reverted ledger invalid in the same
+database transaction. Check validity with
+`GET /v1/admin/indexer/attestations/:attestationId`; consumers must reject
+records reporting `valid: false`.
