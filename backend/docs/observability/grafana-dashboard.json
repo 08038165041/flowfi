@@ -186,6 +186,30 @@
           "legendFormat": "event: {{result}}",
           "range": true,
           "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "editorMode": "code",
+          "expr": "rate(flowfi_indexer_incomplete_batches_total[$__rate_interval])",
+          "legendFormat": "incomplete batches / sec",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, outcome) (rate(flowfi_indexer_recovery_duration_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "recovery p95: {{outcome}}",
+          "range": true,
+          "refId": "D"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "editorMode": "code",
+          "expr": "rate(flowfi_indexer_incomplete_pages_total[$__rate_interval])",
+          "legendFormat": "incomplete pages / sec",
+          "range": true,
+          "refId": "E"
         }
       ],
       "title": "Indexer poll & event outcomes",
@@ -193,7 +217,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "description": "Rows currently sitting in the dead-letter quarantine table. Anything above 0 needs operator attention: replay after an indexer fix, or discard once confirmed unrecoverable.",
+      "description": "Unresolved quarantine and discarded-event integrity incidents. Values are capped at 10,001; anything above 0 needs operator attention.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "thresholds" },
@@ -226,13 +250,13 @@
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
           "editorMode": "code",
-          "expr": "flowfi_db_query_duration_seconds_count{operation=\"SELECT:IndexerDeadLetterEvent\"}",
-          "legendFormat": "dead-letter rows",
+          "expr": "flowfi_indexer_unresolved_completeness_issues",
+          "legendFormat": "unresolved completeness issues",
           "range": true,
           "refId": "A"
         }
       ],
-      "title": "Dead-letter quarantine (rows)",
+      "title": "Unresolved dead-letter quarantine",
       "type": "stat"
     },
     {

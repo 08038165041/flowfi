@@ -8,6 +8,7 @@ import {
   replayFromLedger,
   previewReset,
   previewReplay,
+  resolveCompletenessIncident,
 } from '../../services/indexerService.js';
 import {
   discardDeadLetterHandler,
@@ -23,18 +24,97 @@ import {
 } from '../../controllers/admin.controller.js';
 
 import { prisma, pool } from '../../lib/prisma.js';
+import { getRecentQueryCostDiagnostics } from '../../middleware/rate-limiter.middleware.js';
+import { recordAuditEvent } from '../../services/audit.service.js';
 import { getPoolMetrics } from '../../lib/pg-pool.js';
 import { INDEXER_STATE_ID } from '../../lib/indexer-state.js';
 import { sseService } from '../../services/sse.service.js';
 import { cache } from '../../lib/redis.js';
 import logger from '../../logger.js';
 import { sorobanEventWorker } from '../../workers/soroban-event-worker.js';
+import {
+  createLedgerRangeAttestation,
+  getLedgerRangeAttestation,
+} from '../../services/checkpoint.service.js';
 
 const router = Router();
 
 // All admin routes require admin JWT
 router.use(requireAdmin);
 router.use(adminRateLimiter);
+
+router.get('/query-diagnostics', async (req: Request, res: Response) => {
+  const rawLimit = req.query.limit;
+  const limit = rawLimit === undefined ? 100 : Number(rawLimit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+    res.status(400).json({ error: 'limit must be an integer from 1 to 1000' });
+    return;
+  }
+
+  try {
+    const diagnostics = getRecentQueryCostDiagnostics(limit);
+    await recordAuditEvent({
+      actor: process.env.ADMIN_PUBLIC_KEY ?? 'admin',
+      action: 'query_diagnostics.read',
+      targetType: 'query_diagnostics',
+      targetId: 'recent',
+      outcome: 'success',
+      metadata: { returned: diagnostics.length },
+    });
+    res.json({ diagnostics });
+  } catch (err) {
+    logger.error('[Admin] Failed to read query-cost diagnostics:', err);
+    res.status(500).json({ error: 'Unable to read query diagnostics' });
+  }
+});
+
+router.get('/query-diagnostics/plan', async (req: Request, res: Response) => {
+  const fromLedger = Number(req.query.fromLedger);
+  const toLedger = Number(req.query.toLedger);
+  if (
+    !Number.isSafeInteger(fromLedger) ||
+    !Number.isSafeInteger(toLedger) ||
+    fromLedger < 0 ||
+    toLedger < fromLedger ||
+    toLedger - fromLedger > 100_000
+  ) {
+    res.status(400).json({
+      error: 'fromLedger/toLedger must define a range no larger than 100000 ledgers',
+    });
+    return;
+  }
+
+  try {
+    const result = await pool.query(
+      'EXPLAIN (FORMAT JSON) SELECT "id" FROM "StreamEvent" WHERE "ledgerSequence" BETWEEN $1 AND $2',
+      [fromLedger, toLedger],
+    );
+    await recordAuditEvent({
+      actor: process.env.ADMIN_PUBLIC_KEY ?? 'admin',
+      action: 'query_diagnostics.plan',
+      targetType: 'query_plan',
+      targetId: 'stream-events-by-ledger',
+      outcome: 'success',
+      metadata: { fromLedger, toLedger },
+    });
+    res.json({ query: 'stream-events-by-ledger', plan: result.rows[0]?.['QUERY PLAN'] });
+  } catch (err) {
+    logger.error('[Admin] Failed to collect query plan:', err);
+    try {
+      await recordAuditEvent({
+        actor: process.env.ADMIN_PUBLIC_KEY ?? 'admin',
+        action: 'query_diagnostics.plan',
+        targetType: 'query_plan',
+        targetId: 'stream-events-by-ledger',
+        outcome: 'failure',
+        metadata: { fromLedger, toLedger },
+      });
+    } catch (auditError) {
+      logger.error('[Admin] Failed to audit query-plan request:', auditError);
+    }
+    res.status(500).json({ error: 'Unable to collect query plan' });
+  }
+});
 
 /**
  * @openapi
@@ -350,6 +430,67 @@ router.get('/indexer/status', async (req: Request, res: Response) => {
     res.json(status);
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch indexer status' });
+  }
+});
+
+router.get('/indexer/attestations', async (req: Request, res: Response) => {
+  const startLedger =
+    typeof req.query.startLedger === 'string' ? Number(req.query.startLedger) : NaN;
+  const endLedger =
+    typeof req.query.endLedger === 'string' ? Number(req.query.endLedger) : NaN;
+  if (!Number.isSafeInteger(startLedger) || !Number.isSafeInteger(endLedger)) {
+    res.status(400).json({ error: 'startLedger and endLedger must be integer query parameters' });
+    return;
+  }
+
+  try {
+    const attestation = await createLedgerRangeAttestation(startLedger, endLedger);
+    res.json(attestation);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Failed to create range attestation';
+    const status = message.startsWith('Ledger range must')
+      ? 400
+      : message.includes('event limit')
+        ? 413
+        : message.startsWith('Cannot attest') ||
+            message.startsWith('Checkpoint') ||
+            message.startsWith('Ledger checkpoints')
+          ? 409
+          : 500;
+    res.status(status).json({ error: message });
+  }
+});
+
+router.get('/indexer/attestations/:attestationId', async (req: Request, res: Response) => {
+  try {
+    const result = await getLedgerRangeAttestation(req.params.attestationId);
+    if (!result) {
+      res.status(404).json({ error: 'Attestation not found' });
+      return;
+    }
+    res.json(result);
+  } catch (error) {
+    logger.error('[Admin] Failed to fetch range attestation:', error);
+    res.status(500).json({ error: 'Failed to fetch range attestation' });
+  }
+});
+
+router.post('/indexer/completeness-incidents/:id/resolve', async (req: Request, res: Response) => {
+  if (req.body?.confirm !== true) {
+    res.status(400).json({ error: 'Resolution requires confirm: true' });
+    return;
+  }
+  try {
+    const result = await resolveCompletenessIncident(req.params.id);
+    res.json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Failed to resolve completeness incident';
+    const status = message.includes('not found')
+      ? 404
+      : message.includes('unresolved') || message.includes('cannot be verified')
+        ? 409
+        : 500;
+    res.status(status).json({ error: message });
   }
 });
 
