@@ -6,6 +6,8 @@ import { sorobanEventWorker } from '../workers/soroban-event-worker.js';
 import logger, { requestContext } from '../logger.js';
 import {
   buildContractConfigKey,
+  normalizeEventSchemaRanges,
+  type EventSchemaRange,
   validateContractIndexerConfig,
   type ContractIndexerConfigInput,
   type ContractIndexerValidationError,
@@ -300,6 +302,8 @@ export async function detectAndRepairReorg(
 export interface IndexerStatus {
   lastLedger: number;
   lastCursor: string | null;
+  eventSchemaVersion: number;
+  eventSchemaRanges: EventSchemaRange[];
   updatedAt: Date;
   lagSeconds: number;
 }
@@ -310,6 +314,10 @@ export async function getIndexerStatus(): Promise<IndexerStatus> {
   return {
     lastLedger: state?.lastLedger ?? 0,
     lastCursor: state?.lastCursor ?? null,
+    eventSchemaVersion: 1,
+    eventSchemaRanges: [
+      { fromLedger: 0, toLedger: null, eventSchemaVersion: 1 },
+    ],
     updatedAt: state?.updatedAt ?? new Date(0),
     lagSeconds,
   };
@@ -371,6 +379,7 @@ export interface ReplayPreview {
   eventCount: number;
   minLedgerInReplayRange: number | null;
   maxLedgerInReplayRange: number | null;
+  eventSchemaVersions: number[];
 }
 
 export async function previewReplay(
@@ -386,12 +395,18 @@ export async function previewReplay(
       ? { ledgerSequence: { gte: fromLedger, lte: currentLastLedger } }
       : { ledgerSequence: { gte: fromLedger } };
 
-  const [eventCount, aggregate] = await Promise.all([
+  const [eventCount, aggregate, schemaVersions] = await Promise.all([
     prisma.streamEvent.count({ where: rangeFilter }),
     prisma.streamEvent.aggregate({
       where: rangeFilter,
       _min: { ledgerSequence: true },
       _max: { ledgerSequence: true },
+    }),
+    prisma.streamEvent.findMany({
+      where: rangeFilter,
+      select: { eventSchemaVersion: true },
+      distinct: ['eventSchemaVersion'],
+      orderBy: { eventSchemaVersion: 'asc' },
     }),
   ]);
 
@@ -402,6 +417,7 @@ export async function previewReplay(
     eventCount,
     minLedgerInReplayRange: aggregate._min.ledgerSequence,
     maxLedgerInReplayRange: aggregate._max.ledgerSequence,
+    eventSchemaVersions: schemaVersions.map((row) => row.eventSchemaVersion),
   };
 }
 
@@ -424,6 +440,7 @@ export interface ReplayExecutionReport {
   eventCount: number;
   minLedgerInReplayRange: number | null;
   maxLedgerInReplayRange: number | null;
+  eventSchemaVersions: number[];
   previousLastLedger: number;
   previousLastCursor: string | null;
   failurePosition: number | null;
@@ -475,6 +492,7 @@ export async function executeReplay(
         eventCount: preview.eventCount,
         minLedgerInReplayRange: preview.minLedgerInReplayRange,
         maxLedgerInReplayRange: preview.maxLedgerInReplayRange,
+        eventSchemaVersions: preview.eventSchemaVersions,
         previousLastLedger,
         previousLastCursor,
         failurePosition: null,
@@ -510,6 +528,7 @@ export async function executeReplay(
         eventCount: preview.eventCount,
         minLedgerInReplayRange: preview.minLedgerInReplayRange,
         maxLedgerInReplayRange: preview.maxLedgerInReplayRange,
+        eventSchemaVersions: preview.eventSchemaVersions,
         previousLastLedger,
         previousLastCursor,
         failurePosition: fromLedger,
@@ -548,6 +567,8 @@ export interface ContractIndexerConfig {
   startLedger: number;
   lastLedger: number;
   lastCursor: string | null;
+  eventSchemaVersion: number;
+  eventSchemaRanges: EventSchemaRange[];
   updatedAt: Date;
 }
 
@@ -568,6 +589,8 @@ export interface ContractIndexerStatus {
   enabled: boolean;
   lastLedger: number;
   lastCursor: string | null;
+  eventSchemaVersion: number;
+  eventSchemaRanges: EventSchemaRange[];
   updatedAt: Date;
   lagSeconds: number;
   validationErrors: ContractIndexerValidationError[];
@@ -588,6 +611,8 @@ function toContractIndexerConfig(row: {
   startLedger: number;
   lastLedger: number;
   lastCursor: string | null;
+  eventSchemaVersion: number;
+  eventSchemaRanges: Prisma.JsonValue;
   updatedAt: Date;
 }): ContractIndexerConfig {
   return {
@@ -600,6 +625,12 @@ function toContractIndexerConfig(row: {
     startLedger: row.startLedger,
     lastLedger: row.lastLedger,
     lastCursor: row.lastCursor,
+    eventSchemaVersion: row.eventSchemaVersion,
+    eventSchemaRanges: normalizeEventSchemaRanges(
+      row.eventSchemaRanges,
+      row.startLedger,
+      row.eventSchemaVersion as 1 | 2,
+    ),
     updatedAt: row.updatedAt,
   };
 }
@@ -609,7 +640,7 @@ function toContractIndexerConfig(row: {
  * contract address for stable operator output.
  */
 export async function listContractIndexerConfigs(): Promise<ContractIndexerConfig[]> {
-  const rows = await prisma.contractIndexerConfig.findMany({
+  const rows = await prisma.indexerContractConfig.findMany({
     orderBy: [{ network: 'asc' }, { contractAddress: 'asc' }],
   });
   return rows.map(toContractIndexerConfig);
@@ -635,8 +666,14 @@ export async function upsertContractIndexerConfig(
 
   const configKey = buildContractConfigKey(input);
   const startLedger = input.startLedger ?? 0;
+  const eventSchemaVersion = input.eventSchemaVersion ?? 1;
+  const eventSchemaRanges = normalizeEventSchemaRanges(
+    input.eventSchemaRanges,
+    startLedger,
+    eventSchemaVersion,
+  );
 
-  const row = await prisma.contractIndexerConfig.upsert({
+  const row = await prisma.indexerContractConfig.upsert({
     where: { configKey },
     create: {
       configKey,
@@ -648,12 +685,16 @@ export async function upsertContractIndexerConfig(
       startLedger,
       lastLedger: startLedger,
       lastCursor: null,
+      eventSchemaVersion,
+      eventSchemaRanges,
     },
     update: {
       label: input.label ?? null,
       enabled: input.enabled ?? true,
       // Only advance the start ledger forward; never rewind an existing cursor.
       startLedger,
+      eventSchemaVersion,
+      eventSchemaRanges,
     },
   });
 
@@ -673,11 +714,11 @@ export async function upsertContractIndexerConfig(
 export async function disableContractIndexerConfig(
   configKey: string,
 ): Promise<ContractIndexerConfig | null> {
-  const existing = await prisma.contractIndexerConfig.findUnique({ where: { configKey } });
+  const existing = await prisma.indexerContractConfig.findUnique({ where: { configKey } });
   if (!existing) {
     return null;
   }
-  const row = await prisma.contractIndexerConfig.update({
+  const row = await prisma.indexerContractConfig.update({
     where: { configKey },
     data: { enabled: false },
   });
@@ -705,6 +746,8 @@ export async function getContractIndexerStatus(): Promise<ContractIndexerStatusR
       label: config.label ?? undefined,
       enabled: config.enabled,
       startLedger: config.startLedger,
+      eventSchemaVersion: config.eventSchemaVersion as 1 | 2,
+      eventSchemaRanges: config.eventSchemaRanges,
     });
     const lagSeconds =
       config.lastLedger > 0 ? Math.floor((now - config.updatedAt.getTime()) / 1000) : -1;
@@ -717,6 +760,8 @@ export async function getContractIndexerStatus(): Promise<ContractIndexerStatusR
       enabled: config.enabled,
       lastLedger: config.lastLedger,
       lastCursor: config.lastCursor,
+      eventSchemaVersion: config.eventSchemaVersion,
+      eventSchemaRanges: config.eventSchemaRanges,
       updatedAt: config.updatedAt,
       lagSeconds,
       validationErrors: validation.errors,
