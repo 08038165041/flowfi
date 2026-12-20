@@ -1,4 +1,4 @@
-# Indexer Operations Guide
+# Indexer Operations
 
 ## Late and Out-of-Order Event Handling Policy
 
@@ -29,23 +29,13 @@ Events sharing the same ledger are ordered deterministically by ledger sequence 
 
 ## Migration / API Compatibility Notes
 
-## 0.1 Partner onboarding and go-live checklist
+All amounts remain in exact base units (integer strings) until a documented display/export boundary. Client submissions are never treated as equivalent to on-chain settlement.
 
-This section gives an external integration team a verified path from zero to
-production traffic. It covers credential configuration, webhook handling
-validation, reconciliation testing, and production readiness. Every step is
-runnable and every environment is kept strictly separate: **testnet and
-production never share credentials, endpoints, or webhook secrets.**
+### Cross-Identity Aggregation
 
-### Environment separation
+Requests that would combine totals across incompatible network or contract identities are rejected by default. A caller may only aggregate across identities when it explicitly requests a comparison view; comparison responses keep each identity's sections separate and never sum them into a single interchangeable total.
 
-| Concern | Testnet | Production |
-| --- | --- | --- |
-| API base URL | `https://api.testnet.example.com` | `https://api.example.com` |
-| Soroban RPC | `https://soroban-testnet.stellar.org` | Operator-provided mainnet RPC |
-| Network passphrase | `Test SDF Network ; September 2015` | `Public Global Stellar Network ; September 2015` |
-| API credentials | Testnet-only key | Production key issued after go-live review |
-| Webhook signing secret | Testnet-only secret | Production secret, rotated on schedule |
+### Stale Checkpoints
 
 Rules:
 
