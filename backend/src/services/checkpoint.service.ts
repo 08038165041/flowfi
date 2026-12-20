@@ -1,13 +1,18 @@
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { prisma } from '../lib/prisma.js';
 import { INDEXER_STATE_ID } from '../lib/indexer-state.js';
 import {
   indexerReorgEventsTotal,
+  indexerRecoveryDuration,
   setIndexerRevertedLedgers,
 } from '../lib/metrics.js';
 import logger from '../logger.js';
 import type { Prisma } from '../generated/prisma/index.js';
 import { recordAuditEvent } from './audit.service.js';
+import {
+  EVENT_RETENTION_ADVISORY_LOCK_ID,
+  restoreArchivedEventsForRollback,
+} from './archive.service.js';
 import { sseService } from './sse.service.js';
 
 /**
@@ -101,6 +106,39 @@ interface EventFingerprint {
   id?: string;
 }
 
+export interface AttestationEvent {
+  id: string;
+  streamId: string;
+  eventType: string;
+  amount: string | null;
+  transactionHash: string;
+  ledgerSequence: number;
+  timestamp: string;
+  metadata: string | null;
+  configId: string | null;
+  decoderVersion: number;
+}
+
+export interface LedgerRangeAttestation {
+  attestationId: string;
+  valid: boolean;
+  formatVersion: 1;
+  startLedger: number;
+  endLedger: number;
+  startParentHash: string;
+  endLedgerHash: string;
+  eventCount: number;
+  eventDigest: string;
+  decoderVersions: number[];
+  checkpoints: Array<{
+    ledgerSequence: number;
+    ledgerHash: string;
+    parentHash: string;
+    eventsCount: number;
+    stateRootHash: string;
+  }>;
+}
+
 /**
  * Deterministic digest over an ingestion cycle's events.
  *
@@ -117,6 +155,305 @@ export function computeStateRootHash(events: EventFingerprint[]): string {
     .sort()
     .join('|');
   return createHash('sha256').update(canonical).digest('hex');
+}
+
+function canonicalEventDigest(events: AttestationEvent[]): string {
+  const compareText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+  const canonicalEvents = [...events]
+    .sort(
+      (a, b) =>
+        a.ledgerSequence - b.ledgerSequence ||
+        compareText(a.transactionHash, b.transactionHash) ||
+        compareText(a.eventType, b.eventType) ||
+        compareText(a.id, b.id),
+    )
+    .map((event) => [
+      event.id,
+      event.streamId,
+      event.eventType,
+      event.amount,
+      event.transactionHash,
+      event.ledgerSequence,
+      event.timestamp,
+      event.metadata,
+      event.configId,
+      event.decoderVersion,
+    ]);
+  return createHash('sha256').update(JSON.stringify(canonicalEvents)).digest('hex');
+}
+
+/** Create a bounded, deterministic attestation for a contiguous canonical ledger range. */
+export async function createLedgerRangeAttestation(
+  startLedger: number,
+  endLedger: number,
+): Promise<LedgerRangeAttestation> {
+  const maxRange = 1_000;
+  if (
+    !Number.isSafeInteger(startLedger) ||
+    !Number.isSafeInteger(endLedger) ||
+    startLedger < 1 ||
+    endLedger < startLedger ||
+    endLedger - startLedger + 1 > maxRange
+  ) {
+    throw new Error(`Ledger range must be a positive, contiguous range of at most ${maxRange} ledgers`);
+  }
+
+  const [checkpoints, databaseEvents] = await Promise.all([
+    prisma.ledgerCheckpoint.findMany({
+      where: {
+        ledgerSequence: { gte: startLedger, lte: endLedger },
+        isReverted: false,
+      },
+      orderBy: { ledgerSequence: 'asc' },
+    }),
+    prisma.streamEvent.findMany({
+      where: { ledgerSequence: { gte: startLedger, lte: endLedger } },
+      orderBy: [
+        { ledgerSequence: 'asc' },
+        { transactionHash: 'asc' },
+        { eventType: 'asc' },
+        { id: 'asc' },
+      ],
+      take: 100_001,
+      select: {
+        id: true,
+        streamId: true,
+        eventType: true,
+        amount: true,
+        transactionHash: true,
+        ledgerSequence: true,
+        timestamp: true,
+        metadata: true,
+        configId: true,
+        config: { select: { eventSchemaVersion: true } },
+      },
+    }),
+  ]);
+  if (checkpoints.length !== endLedger - startLedger + 1) {
+    throw new Error('Cannot attest a range with missing or reverted ledger checkpoints');
+  }
+  if (databaseEvents.length > 100_000) {
+    throw new Error('Ledger range exceeds the attestation event limit');
+  }
+
+  const events: AttestationEvent[] = databaseEvents.map((event) => ({
+    id: event.id,
+    streamId: event.streamId.toString(),
+    eventType: event.eventType,
+    amount: event.amount,
+    transactionHash: event.transactionHash,
+    ledgerSequence: event.ledgerSequence,
+    timestamp: event.timestamp.toString(),
+    metadata: event.metadata,
+    configId: event.configId,
+    decoderVersion: event.config?.eventSchemaVersion ?? 1,
+  }));
+  const eventsByLedger = new Map<number, AttestationEvent[]>();
+  for (const event of events) {
+    const ledgerEvents = eventsByLedger.get(event.ledgerSequence) ?? [];
+    ledgerEvents.push(event);
+    eventsByLedger.set(event.ledgerSequence, ledgerEvents);
+  }
+
+  const attestedCheckpoints: LedgerRangeAttestation['checkpoints'] = [];
+  for (let index = 0; index < checkpoints.length; index += 1) {
+    const checkpoint = checkpoints[index]!;
+    const ledgerEvents = eventsByLedger.get(checkpoint.ledgerSequence) ?? [];
+    const stateRootHash = checkpoint.stateRootHash;
+    if (!stateRootHash || ledgerEvents.length !== checkpoint.eventsCount) {
+      throw new Error(`Checkpoint ${checkpoint.ledgerSequence} has incomplete event evidence`);
+    }
+    if (
+      computeStateRootHash(
+        ledgerEvents.map((event) => ({
+          ledgerSequence: event.ledgerSequence,
+          transactionHash: event.transactionHash,
+          eventType: event.eventType,
+        })),
+      ) !== stateRootHash
+    ) {
+      throw new Error(`Checkpoint ${checkpoint.ledgerSequence} event digest does not match`);
+    }
+
+    const previous = checkpoints[index - 1];
+    if (previous && checkpoint.parentHash !== previous.ledgerHash) {
+      throw new Error(`Checkpoint chain is discontinuous at ledger ${checkpoint.ledgerSequence}`);
+    }
+    attestedCheckpoints.push({
+      ledgerSequence: checkpoint.ledgerSequence,
+      ledgerHash: checkpoint.ledgerHash,
+      parentHash: checkpoint.parentHash,
+      eventsCount: checkpoint.eventsCount,
+      stateRootHash,
+    });
+  }
+
+  const attestation: Omit<LedgerRangeAttestation, 'attestationId' | 'valid'> = {
+    formatVersion: 1,
+    startLedger,
+    endLedger,
+    startParentHash: checkpoints[0]!.parentHash,
+    endLedgerHash: checkpoints.at(-1)!.ledgerHash,
+    eventCount: events.length,
+    eventDigest: canonicalEventDigest(events),
+    decoderVersions: [...new Set(events.map((event) => event.decoderVersion))].sort((a, b) => a - b),
+    checkpoints: attestedCheckpoints,
+  };
+  const attestationId = randomUUID();
+  await prisma.$transaction(async (tx) => {
+    const currentCheckpoints = await tx.ledgerCheckpoint.findMany({
+      where: {
+        ledgerSequence: { gte: startLedger, lte: endLedger },
+        isReverted: false,
+      },
+      orderBy: { ledgerSequence: 'asc' },
+      select: {
+        ledgerSequence: true,
+        ledgerHash: true,
+        parentHash: true,
+        eventsCount: true,
+        stateRootHash: true,
+      },
+    });
+    const currentEvents = await tx.streamEvent.findMany({
+      where: { ledgerSequence: { gte: startLedger, lte: endLedger } },
+      orderBy: [
+        { ledgerSequence: 'asc' },
+        { transactionHash: 'asc' },
+        { eventType: 'asc' },
+        { id: 'asc' },
+      ],
+      take: 100_001,
+      select: {
+        id: true,
+        streamId: true,
+        eventType: true,
+        amount: true,
+        transactionHash: true,
+        ledgerSequence: true,
+        timestamp: true,
+        metadata: true,
+        configId: true,
+        config: { select: { eventSchemaVersion: true } },
+      },
+    });
+    const currentAttestationEvents: AttestationEvent[] = currentEvents.map((event) => ({
+      id: event.id,
+      streamId: event.streamId.toString(),
+      eventType: event.eventType,
+      amount: event.amount,
+      transactionHash: event.transactionHash,
+      ledgerSequence: event.ledgerSequence,
+      timestamp: event.timestamp.toString(),
+      metadata: event.metadata,
+      configId: event.configId,
+      decoderVersion: event.config?.eventSchemaVersion ?? 1,
+    }));
+    if (
+      currentCheckpoints.length !== attestedCheckpoints.length ||
+      currentCheckpoints.some(
+        (checkpoint, index) =>
+          checkpoint.ledgerSequence !== attestedCheckpoints[index]?.ledgerSequence ||
+          checkpoint.ledgerHash !== attestedCheckpoints[index]?.ledgerHash ||
+          checkpoint.parentHash !== attestedCheckpoints[index]?.parentHash ||
+          checkpoint.eventsCount !== attestedCheckpoints[index]?.eventsCount ||
+          checkpoint.stateRootHash !== attestedCheckpoints[index]?.stateRootHash,
+      ) ||
+      currentEvents.length > 100_000 ||
+      canonicalEventDigest(currentAttestationEvents) !== attestation.eventDigest
+    ) {
+      throw new Error('Ledger checkpoints or events changed while the attestation was being created');
+    }
+    await tx.$executeRaw`
+      INSERT INTO "LedgerRangeAttestation"
+        ("id", "startLedger", "endLedger", "eventDigest", "payload")
+      VALUES (
+        ${attestationId}, ${startLedger}, ${endLedger},
+        ${attestation.eventDigest}, ${JSON.stringify(attestation)}::jsonb
+      )
+    `;
+  }, { isolationLevel: 'Serializable' });
+  return { ...attestation, attestationId, valid: true };
+}
+
+export async function getLedgerRangeAttestation(attestationId: string): Promise<{
+  attestation: LedgerRangeAttestation;
+  valid: boolean;
+  invalidatedAt: Date | null;
+} | null> {
+  const [record] = await prisma.$queryRaw<
+    Array<{ payload: LedgerRangeAttestation; invalidatedAt: Date | null }>
+  >`
+    SELECT "payload", "invalidatedAt"
+    FROM "LedgerRangeAttestation"
+    WHERE "id" = ${attestationId}
+  `;
+  if (!record) return null;
+  return {
+    attestation: { ...record.payload, attestationId, valid: record.invalidatedAt === null },
+    valid: record.invalidatedAt === null,
+    invalidatedAt: record.invalidatedAt,
+  };
+}
+
+/** Verify an attestation from supplied event data without relying on database ordering. */
+export function verifyLedgerRangeAttestation(
+  attestation: LedgerRangeAttestation,
+  events: AttestationEvent[],
+): boolean {
+  if (
+    attestation.valid !== true ||
+    attestation.formatVersion !== 1 ||
+    !Number.isSafeInteger(attestation.startLedger) ||
+    !Number.isSafeInteger(attestation.endLedger) ||
+    attestation.endLedger < attestation.startLedger ||
+    attestation.endLedger - attestation.startLedger + 1 !== attestation.checkpoints.length ||
+    attestation.eventCount !== events.length ||
+    attestation.eventDigest !== canonicalEventDigest(events)
+  ) {
+    return false;
+  }
+  const decoderVersions = [...new Set(events.map((event) => event.decoderVersion))].sort(
+    (a, b) => a - b,
+  );
+  if (JSON.stringify(decoderVersions) !== JSON.stringify(attestation.decoderVersions)) {
+    return false;
+  }
+
+  const eventsByLedger = new Map<number, AttestationEvent[]>();
+  for (const event of events) {
+    if (
+      event.ledgerSequence < attestation.startLedger ||
+      event.ledgerSequence > attestation.endLedger
+    ) {
+      return false;
+    }
+    const ledgerEvents = eventsByLedger.get(event.ledgerSequence) ?? [];
+    ledgerEvents.push(event);
+    eventsByLedger.set(event.ledgerSequence, ledgerEvents);
+  }
+
+  return attestation.checkpoints.every((checkpoint, index) => {
+    const expectedSequence = attestation.startLedger + index;
+    if (checkpoint.ledgerSequence !== expectedSequence) return false;
+    if (index > 0 && checkpoint.parentHash !== attestation.checkpoints[index - 1]!.ledgerHash) {
+      return false;
+    }
+    const ledgerEvents = eventsByLedger.get(expectedSequence) ?? [];
+    return (
+      checkpoint.eventsCount === ledgerEvents.length &&
+      checkpoint.stateRootHash ===
+        computeStateRootHash(
+          ledgerEvents.map((event) => ({
+            ledgerSequence: event.ledgerSequence,
+            transactionHash: event.transactionHash,
+            eventType: event.eventType,
+          })),
+        )
+    );
+  }) &&
+    attestation.checkpoints[0]?.parentHash === attestation.startParentHash &&
+    attestation.checkpoints.at(-1)?.ledgerHash === attestation.endLedgerHash;
 }
 
 /** Persist (or refresh) the checkpoint for one ingested ledger. */
@@ -261,6 +598,8 @@ export async function detectReorg(
  */
 export async function rollbackAboveLedger(safeLedger: number): Promise<RollbackResult> {
   const result = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(${EVENT_RETENTION_ADVISORY_LOCK_ID})`;
+    await restoreArchivedEventsForRollback(tx, safeLedger);
     const affected = await tx.streamEvent.findMany({
       where: { ledgerSequence: { gt: safeLedger } },
       select: { streamId: true, ledgerSequence: true },
@@ -288,6 +627,17 @@ export async function rollbackAboveLedger(safeLedger: number): Promise<RollbackR
       where: { ledgerSequence: { gt: safeLedger }, isReverted: false },
       data: { isReverted: true },
     });
+
+    await tx.$executeRaw`
+      UPDATE "LedgerRangeAttestation"
+      SET "invalidatedAt" = NOW()
+      WHERE "endLedger" > ${safeLedger} AND "invalidatedAt" IS NULL
+    `;
+    await tx.$executeRaw`
+      UPDATE "IndexerCompletenessIncident"
+      SET "resolvedAt" = NULL
+      WHERE "ledgerSequence" > ${safeLedger} AND "resolvedAt" IS NOT NULL
+    `;
 
     await tx.indexerState.upsert({
       where: { id: INDEXER_STATE_ID },
@@ -370,9 +720,14 @@ export async function verifyAndRecover(
   );
 
   let rollback: RollbackResult;
+  const recoveryStartedAt = Date.now();
   try {
     rollback = await rollbackAboveLedger(detection.safeLedger);
   } catch (error) {
+    indexerRecoveryDuration.observe(
+      { outcome: 'failure' },
+      Math.max(0, Date.now() - recoveryStartedAt) / 1000,
+    );
     await recordAuditEvent({
       actor: 'system:indexer',
       action: 'indexer.reconciliation.rollback',
@@ -384,6 +739,10 @@ export async function verifyAndRecover(
     });
     throw error;
   }
+  indexerRecoveryDuration.observe(
+    { outcome: 'success' },
+    Math.max(0, Date.now() - recoveryStartedAt) / 1000,
+  );
   indexerReorgEventsTotal.inc({ outcome: 'rolled_back' });
   setIndexerRevertedLedgers(rollback.ledgersRolledBack);
 

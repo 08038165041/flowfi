@@ -1,6 +1,11 @@
 import { Router, type Request, type Response } from 'express';
 import net from 'node:net';
-import { getMetricsRegistry, metricsContentType } from '../lib/metrics.js';
+import {
+  getMetricsRegistry,
+  metricsContentType,
+  setIndexerUnresolvedCompletenessIssues,
+} from '../lib/metrics.js';
+import { getUnresolvedIndexerCompletenessCount } from '../lib/indexer-completeness.js';
 import logger from '../logger.js';
 
 const router = Router();
@@ -118,8 +123,11 @@ router.get('/', (req: Request, res: Response) => {
   }
 
   res.setHeader('Content-Type', metricsContentType);
-  getMetricsRegistry()
-    .metrics()
+  getUnresolvedIndexerCompletenessCount()
+    .then((count) => {
+      setIndexerUnresolvedCompletenessIssues(count);
+      return getMetricsRegistry().metrics();
+    })
     .then((body) => {
       res.status(200).send(body);
     })
