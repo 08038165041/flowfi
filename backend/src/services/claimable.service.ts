@@ -23,7 +23,16 @@ export interface ClaimableAmountResult {
   claimableAmount: string;
   actionable: boolean;
   calculatedAt: number;
-  calculationVersion: number;
+  calculation: {
+    version: 'soroban-claimable-v1';
+    ratePerSecond: string;
+    effectiveElapsedSeconds: string;
+    streamedBaseUnits: string | null;
+    remainingCapBaseUnits: string;
+    rawClaimableBaseUnits: string;
+    actionableBaseUnits: string;
+    capped: boolean;
+  };
   cached: boolean;
   cachedAt?: string;
 }
@@ -166,7 +175,16 @@ export class ClaimableAmountService {
       claimableAmount: actionableAmount.toString(),
       actionable: actionableAmount > 0n,
       calculatedAt,
-      calculationVersion: CLAIMABLE_CALCULATION_VERSION,
+      calculation: {
+        version: 'soroban-claimable-v1',
+        ratePerSecond: ratePerSecond.toString(),
+        effectiveElapsedSeconds: elapsed.toString(),
+        streamedBaseUnits: streamedAmount?.toString() ?? null,
+        remainingCapBaseUnits: remainingAmount.toString(),
+        rawClaimableBaseUnits: rawClaimable.toString(),
+        actionableBaseUnits: actionableAmount.toString(),
+        capped: streamedAmount === null || streamedAmount > remainingAmount,
+      },
     };
 
     cache.set(cacheKey, value, this.cacheTtlMs / 1000);

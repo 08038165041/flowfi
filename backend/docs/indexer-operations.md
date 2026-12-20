@@ -759,3 +759,42 @@ and releases the lease so another replica can take over promptly.
 | `indexer_cursor_ledger` | Current indexed ledger |
 | `indexer_lag_ledgers` | Chain head minus indexed ledger |
 | `indexer_snapshot_stale_total` | Snapshots served while stale |
+## Completeness and unresolved incidents
+
+The health endpoint returns 503 while quarantined events or discarded-event
+completeness incidents remain. Discarding a poison event removes it from the
+replay queue but records an incident, so operators cannot make an incomplete
+ledger range appear healthy by discarding the event. After re-indexing the
+event, resolve the incident with
+`POST /v1/admin/indexer/completeness-incidents/:id/resolve` and
+`{"confirm":true}`. The endpoint only resolves an incident if its event is
+present in a non-reverted checkpoint. Until then the incident remains in the
+bounded Prometheus completeness gauge and keeps readiness degraded.
+
+## Canonical ledger-range attestations
+
+Administrators can generate a bounded attestation with
+`GET /v1/admin/indexer/attestations?startLedger=<n>&endLedger=<n>`. Ranges are
+limited to 1,000 ledgers and 100,000 stored events. The response includes the
+ordered checkpoint chain, event digest, event counts, and decoder schema
+versions. The request fails closed when any ledger checkpoint is absent or
+reverted, event counts differ, a per-ledger state root does not match, or parent
+hashes are discontinuous. Because the current worker persists checkpoints for
+event-bearing ledgers, a requested range containing uncheckpointed empty
+ledgers is not attestable.
+
+The attestation uses format version 1. Its event digest hashes a JSON
+serialization of events sorted by `(ledgerSequence, transactionHash,
+eventType, id)` and includes the event's identity, stream, amount, timestamp,
+metadata, contract configuration, and decoder version. The checkpoint root
+continues to cover the worker's ingestion fingerprint. Independent software
+can validate the event digest and checkpoint roots using the exported
+`verifyLedgerRangeAttestation` helper and the ordered event data. It must also
+compare the ledger hashes with a trusted canonical Stellar source; the
+attestation is not a signature from the network.
+
+Each generated attestation is stored with its payload. A rollback marks all
+attestations whose range intersects a reverted ledger invalid in the same
+database transaction. Check validity with
+`GET /v1/admin/indexer/attestations/:attestationId`; consumers must reject
+records reporting `valid: false`.

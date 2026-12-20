@@ -2,7 +2,11 @@ import { prisma } from '../lib/prisma.js';
 import { organizationRepository } from '../repositories/organization.repository.js';
 import { recordAuditEvent } from './audit.service.js';
 import * as crypto from 'crypto';
-import type { OrganizationMembershipRecord, OrganizationRole } from '../middleware/organization.js';
+import {
+  isOrganizationActionAuthorized,
+  type OrganizationMembershipRecord,
+  type OrganizationRole,
+} from '../middleware/organization.js';
 
 export type TreasuryReconciliationStatus = 'reconciled' | 'stale' | 'unknown';
 
@@ -44,23 +48,32 @@ export async function createOrganization(input: {
 }> {
   const { ownerWalletAddress, name, slug, network } = input;
 
-  const organization = await prisma.organization.create({
-    data: {
-      name,
-      slug,
-      network,
-      ownerWalletAddress,
-      members: {
-        create: {
-          walletAddress: ownerWalletAddress,
-          role: 'OWNER',
+  return prisma.$transaction(async (tx) => {
+    const organization = await tx.organization.create({
+      data: {
+        name,
+        slug,
+        network,
+        ownerWalletAddress,
+        members: {
+          create: {
+            walletAddress: ownerWalletAddress,
+            role: 'OWNER',
+          },
         },
       },
-    },
-    select: { id: true, slug: true, network: true, ownerWalletAddress: true },
+      select: { id: true, slug: true, network: true, ownerWalletAddress: true },
+    });
+    await recordAuditEvent({
+      actor: ownerWalletAddress,
+      action: 'organization.created',
+      targetType: 'organization',
+      targetId: organization.id,
+      outcome: 'success',
+      after: { slug: organization.slug, network: organization.network },
+    }, tx);
+    return organization;
   });
-
-  return organization;
 }
 
 /**
@@ -97,6 +110,75 @@ export async function listMembers(input: {
     invitedBy: m.invitedBy,
     joinedAt: m.joinedAt.toISOString(),
   }));
+}
+
+export async function getCurrentOrganizationWorkspace(input: {
+  walletAddress: string;
+  network: string;
+}): Promise<{
+  id: string;
+  name: string;
+  members: Array<{ id: string; name: string; wallet: string; role: string }>;
+  invitations: Array<{
+    id: string;
+    email: string;
+    role: string;
+    status: string;
+    invitedBy: string;
+    expiresAt: string;
+  }>;
+} | null> {
+  const { walletAddress, network } = input;
+  const membership = await prisma.organizationMember.findFirst({
+    where: { walletAddress, organization: { network } },
+    orderBy: { joinedAt: 'asc' },
+    select: {
+      organization: {
+        select: { id: true, name: true },
+      },
+    },
+  });
+  if (!membership) return null;
+
+  const organizationId = membership.organization.id;
+  const [members, invitations] = await Promise.all([
+    prisma.organizationMember.findMany({
+      where: { organizationId },
+      orderBy: { joinedAt: 'asc' },
+      select: { id: true, walletAddress: true, role: true },
+    }),
+    prisma.organizationInvitation.findMany({
+      where: { organizationId },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        walletAddress: true,
+        role: true,
+        status: true,
+        invitedBy: true,
+        expiresAt: true,
+      },
+    }),
+  ]);
+
+  return {
+    id: organizationId,
+    name: membership.organization.name,
+    members: members.map((member) => ({
+      id: member.id,
+      name: member.walletAddress,
+      wallet: member.walletAddress,
+      role: member.role.toLowerCase(),
+    })),
+    invitations: invitations.map((invitation) => ({
+      id: invitation.id,
+      email: invitation.walletAddress,
+      role: invitation.role.toLowerCase(),
+      status: invitation.status.toLowerCase(),
+      invitedBy: invitation.invitedBy ?? 'Unknown',
+      expiresAt: invitation.expiresAt.toISOString(),
+    })),
+  };
 }
 
 /**
@@ -161,20 +243,18 @@ export async function inviteMember(input: {
         expiresAt,
         invitedBy: inviterWalletAddress,
       },
-      select: { id: true, token: true, expiresAt: true },
+      select: { token: true, expiresAt: true },
     });
     await recordAuditEvent({
       actor: inviterWalletAddress,
-      action: 'organization.invitation.create',
-      targetType: 'organization_invitation',
-      targetId: created.id,
+      action: 'organization.member.invited',
+      targetType: 'organization',
+      targetId: organizationId,
       outcome: 'success',
-      after: { organizationId, walletAddress: inviteeWalletAddress, role },
-      metadata: { network },
+      metadata: { role },
     }, tx);
     return created;
   });
-
   return { token: invitation.token, expiresAt: invitation.expiresAt.toISOString() };
 }
 
@@ -239,11 +319,22 @@ export async function acceptInvitation(input: {
         role: invitation.role,
         invitedBy: invitation.invitedBy,
       },
-    });
-
-    const accepted = await tx.organizationInvitation.updateMany({
-      where: { id: invitation.id, status: 'PENDING' },
-      data: { status: 'ACCEPTED', acceptedAt: new Date() },
+    },
+  });
+  if (existing) {
+    await prisma.$transaction(async (tx) => {
+      await tx.organizationInvitation.update({
+        where: { id: invitation.id },
+        data: { status: 'ACCEPTED', acceptedAt: new Date() },
+      });
+      await recordAuditEvent({
+        actor: walletAddress,
+        action: 'organization.member.invitation.accepted',
+        targetType: 'organization',
+        targetId: invitation.organizationId,
+        outcome: 'success',
+        metadata: { role: existing.role },
+      }, tx);
     });
     if (accepted.count !== 1) {
       throw new Error('Invitation cannot be accepted');
@@ -268,6 +359,30 @@ export async function acceptInvitation(input: {
       network: invitation.organization.network,
       role: membership.role as OrganizationRole,
     };
+  }
+
+  const membership = await prisma.$transaction(async (tx) => {
+    const created = await tx.organizationMember.create({
+      data: {
+        organizationId: invitation.organizationId,
+        walletAddress,
+        role: invitation.role,
+        invitedBy: invitation.invitedBy,
+      },
+    });
+    await tx.organizationInvitation.update({
+      where: { id: invitation.id },
+      data: { status: 'ACCEPTED', acceptedAt: new Date() },
+    });
+    await recordAuditEvent({
+      actor: walletAddress,
+      action: 'organization.member.invitation.accepted',
+      targetType: 'organization',
+      targetId: invitation.organizationId,
+      outcome: 'success',
+      metadata: { role: created.role },
+    }, tx);
+    return created;
   });
 
   if ('expired' in result) throw new Error('Invitation has expired');
@@ -373,31 +488,23 @@ export async function revokeInvitation(input: {
       throw new Error(`Invitation is ${invitation.status.toLowerCase()} and cannot be revoked`);
     }
 
-    const actor = await tx.organizationMember.findUnique({
+  await prisma.$transaction(async (tx) => {
+    await tx.organizationMember.delete({
       where: {
-        organizationId_walletAddress: { organizationId, walletAddress: actorWalletAddress },
+        organizationId_walletAddress: {
+          organizationId,
+          walletAddress: targetWalletAddress,
+        },
       },
     });
-    if (!actor || (actor.role !== 'OWNER' && actor.role !== 'ADMIN')) {
-      throw new Error('Only owners and admins can revoke invitations');
-    }
-
-    const revoked = await tx.organizationInvitation.updateMany({
-      where: { id: invitationId, organizationId, status: 'PENDING' },
-      data: { status: 'REVOKED' },
-    });
-    if (revoked.count !== 1) throw new Error('Invitation cannot be revoked');
     await recordAuditEvent({
       actor: actorWalletAddress,
-      action: 'organization.invitation.revoke',
-      targetType: 'organization_invitation',
-      targetId: invitation.id,
+      action: 'organization.member.removed',
+      targetType: 'organization',
+      targetId: organizationId,
       outcome: 'success',
-      before: { status: invitation.status },
-      after: { status: 'REVOKED' },
-      metadata: { organizationId, network },
+      metadata: { removedRole: target.role },
     }, tx);
-    return { revoked: true };
   });
 }
 
@@ -484,13 +591,98 @@ export async function changeMemberRole(input: {
 }
 
 /**
+ * Change a member's organization role after checking the authoritative
+ * organization action matrix. The last owner cannot be demoted.
+ */
+export async function changeMemberRole(input: {
+  organizationId: string;
+  network: string;
+  actorWalletAddress: string;
+  targetWalletAddress: string;
+  role: OrganizationRole;
+}): Promise<{ walletAddress: string; role: OrganizationRole }> {
+  const {
+    organizationId,
+    network,
+    actorWalletAddress,
+    targetWalletAddress,
+    role,
+  } = input;
+
+  const organization = await organizationRepository.findOrganizationByIdAndNetwork(
+    organizationId,
+    network,
+  );
+  if (!organization) {
+    throw new Error('Organization not found on this network');
+  }
+
+  return prisma.$transaction(async (transaction) => {
+    const actor = await transaction.organizationMember.findUnique({
+      where: {
+        organizationId_walletAddress: {
+          organizationId,
+          walletAddress: actorWalletAddress,
+        },
+      },
+    });
+    if (!actor || !isOrganizationActionAuthorized(actor.role as OrganizationRole, 'role:change')) {
+      throw new Error('Actor is not authorized to change organization roles');
+    }
+    if (role === 'OWNER' && actor.role !== 'OWNER') {
+      throw new Error('Only an owner may assign the owner role');
+    }
+
+    const target = await transaction.organizationMember.findUnique({
+      where: {
+        organizationId_walletAddress: {
+          organizationId,
+          walletAddress: targetWalletAddress,
+        },
+      },
+    });
+    if (!target) {
+      throw new Error('Target is not a member of this organization');
+    }
+    if (target.role === 'OWNER' && actor.role !== 'OWNER') {
+      throw new Error('Only an owner may change an owner role');
+    }
+
+    if (target.role === 'OWNER' && role !== 'OWNER') {
+      const ownerCount = await transaction.organizationMember.count({
+        where: { organizationId, role: 'OWNER' },
+      });
+      if (ownerCount <= 1) {
+        throw new Error('Cannot demote the last owner; transfer ownership first');
+      }
+    }
+
+    const updated = await transaction.organizationMember.update({
+      where: {
+        organizationId_walletAddress: {
+          organizationId,
+          walletAddress: targetWalletAddress,
+        },
+      },
+      data: { role },
+      select: { walletAddress: true, role: true },
+    });
+
+    return {
+      walletAddress: updated.walletAddress,
+      role: updated.role as OrganizationRole,
+    };
+  }, { isolationLevel: 'Serializable' });
+}
+
+/**
  * Compute an operator-facing treasury balance and liability summary for an
  * organization on a given network (issue #235).
  *
  * The summary reconciles configured treasury assets (deposited amounts),
  * recorded fees, and outstanding payment liabilities (deposited but not yet
- * withdrawn) against the source ledger. Access is restricted to OWNER/ADMIN
- * callers by the route middleware.
+ * withdrawn) against the source ledger. The route applies a role-based field
+ * projection before serializing the summary.
  */
 export async function getTreasurySummary(input: {
   organizationId: string;
@@ -507,10 +699,6 @@ export async function getTreasurySummary(input: {
   if (!membership) {
     throw new Error('Actor is not a member of this organization');
   }
-  if (membership.role !== 'OWNER' && membership.role !== 'ADMIN') {
-    throw new Error('Treasury summary is restricted to owners and admins');
-  }
-
   // Source ledger: the latest non-reverted checkpoint, falling back to the
   // indexer state when no checkpoint exists.
   const checkpoint = await prisma.ledgerCheckpoint.findFirst({
@@ -540,7 +728,8 @@ export async function getTreasurySummary(input: {
   // Aggregate stream balances per token. Streams are not network-scoped in the
   // legacy schema, so we summarize all streams and tag the network in the
   // response for operator awareness (issue #236 migration note).
-  const streams = await prisma.stream.findMany({
+  const canViewFinancialFields = membership.role === 'OWNER' || membership.role === 'ADMIN';
+  const streams = canViewFinancialFields ? await prisma.stream.findMany({
     where: {},
     select: {
       tokenAddress: true,
@@ -548,7 +737,7 @@ export async function getTreasurySummary(input: {
       withdrawnAmount: true,
       isActive: true,
     },
-  });
+  }) : [];
 
   const assetsByToken = new Map<string, { deposited: bigint; withdrawn: bigint }>();
   let outstandingLiabilities = 0n;
@@ -581,10 +770,10 @@ export async function getTreasurySummary(input: {
 
   // Recorded fees from FEE_COLLECTED events (grouped in SQL by the admin
   // metrics endpoint pattern). Here we aggregate in Node over the event table.
-  const feeEvents = await prisma.streamEvent.findMany({
+  const feeEvents = canViewFinancialFields ? await prisma.streamEvent.findMany({
     where: { eventType: 'FEE_COLLECTED' },
     select: { amount: true, metadata: true },
-  });
+  }) : [];
 
   for (const event of feeEvents) {
     let token = 'unknown';

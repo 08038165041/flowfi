@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto';
 import { prisma } from '../lib/prisma.js';
-import type { Prisma } from '../generated/prisma/index.js';
+import { ArchiveService } from './archive.service.js';
 import { INDEXER_STATE_ID } from '../lib/indexer-state.js';
 import { sorobanEventWorker } from '../workers/soroban-event-worker.js';
 import logger, { requestContext } from '../logger.js';
@@ -465,6 +465,17 @@ export async function executeReplay(
     const preview = await previewReplay(fromLedger);
     const previousLastLedger = preview.currentLastLedger;
     const previousLastCursor = preview.currentLastCursor;
+    const retention = new ArchiveService(prisma);
+    const retentionLockId = await retention.protectRange({
+      fromLedger,
+      toLedger: Math.max(
+        fromLedger,
+        preview.currentLastLedger,
+        preview.maxLedgerInReplayRange ?? fromLedger,
+      ),
+      scopeType: 'REPLAY',
+      scopeId: requestId,
+    });
 
     try {
       await resetIndexer(fromLedger);
@@ -524,6 +535,8 @@ export async function executeReplay(
         errorMessage,
         cursorPreserved: true,
       };
+    } finally {
+      await retention.releaseRangeLock(retentionLockId);
     }
   });
 }

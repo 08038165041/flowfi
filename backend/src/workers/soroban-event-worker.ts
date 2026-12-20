@@ -3,10 +3,15 @@ import { hostname } from "os";
 import { rpc, xdr, StrKey } from "@stellar/stellar-sdk";
 import { prisma } from "../lib/prisma.js";
 import { recordAuditEvent } from "../services/audit.service.js";
-import { INDEXER_STATE_ID, ensureIndexerState } from "../lib/indexer-state.js";
+import {
+  INDEXER_STATE_ID,
+  ensureIndexerState,
+  writeCursorWithFence,
+} from "../lib/indexer-state.js";
 import {
   loadEnabledIndexerConfigs,
   advanceIndexerConfigCursor,
+  updateIndexerConfigLatestLedger,
   type IndexerContractConfig,
 } from "../lib/indexer-config.js";
 import {
@@ -21,7 +26,10 @@ import {
 } from "../services/indexerService.js";
 import {
   indexerEventsProcessedTotal,
+  indexerIncompleteBatchesTotal,
+  indexerIncompletePagesTotal,
   indexerPollsTotal,
+  indexerConfigQueueLag,
   recordRpcRequest,
   recordIndexerLag,
   recordIndexerEventsPerLedger,
@@ -36,7 +44,6 @@ import {
   renewIndexerLease,
   releaseIndexerLease,
   isLeaseHeld,
-  getHeldFencingToken,
   type IndexerLease,
 } from "../lib/indexer-lease.js";
 import { withSpan } from "../lib/tracing.js";
@@ -202,6 +209,10 @@ export class SorobanEventWorker {
   private readonly batchMaxDurationMs: number;
   /** Max attempts for a batch transaction before falling back to per-event. */
   private readonly batchMaxAttempts: number;
+  /** Maximum concurrent configurations sharing the global RPC/DB pool. */
+  private readonly maxConcurrentConfigs: number;
+  /** Maximum getEvents requests this worker may issue in one poll cycle. */
+  private readonly maxRequestsPerCycle: number;
 
   private isRunning = false;
   private pollTimer: NodeJS.Timeout | undefined;
@@ -223,6 +234,8 @@ export class SorobanEventWorker {
   private activeBatch: Promise<void> | null = null;
   /** Promise chain that serializes all `fetchAndProcessEvents` invocations. */
   private batchMutex: Promise<void> = Promise.resolve();
+  /** Starting position for round-robin scheduling when a cycle is budget-capped. */
+  private nextConfigOffset = 0;
 
   /** Lifetime count of events that processed without throwing. */
   private eventsProcessed = 0;
@@ -288,6 +301,23 @@ export class SorobanEventWorker {
         10,
       ) || EVENT_BATCH_MAX_ATTEMPTS_DEFAULT,
     );
+    this.maxConcurrentConfigs = this.readPositiveInteger(
+      process.env.INDEXER_MAX_CONCURRENT_CONFIGS,
+      4,
+    );
+    this.maxRequestsPerCycle = this.readPositiveInteger(
+      process.env.INDEXER_MAX_REQUESTS_PER_CYCLE,
+      100,
+    );
+  }
+
+  private readPositiveInteger(value: string | undefined, fallback: number): number {
+    if (value === undefined) return fallback;
+    const parsed = Number(value);
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      throw new Error('Indexer concurrency and request budgets must be positive integers.');
+    }
+    return parsed;
   }
 
   /** Stable owner identity used for lease acquisition (exposed for tests). */
@@ -731,19 +761,14 @@ export class SorobanEventWorker {
       return;
     }
 
-    for (const config of configs) {
-      // Never advance a cursor without the lease; a concurrent takeover may
-      // have happened while earlier configs were processed.
-      if (!this.leaseHeld || this.fencingToken === null) {
-        logger.warn(
-          "[SorobanWorker] Aborting per-contract poll — indexer lease not held.",
-        );
-        return;
-      }
+    await this.runConfigsFairly(configs, fencingToken);
+  }
 
-      // Skip configs whose network identity does not match this worker's
-      // configured network. Indexing a contract on a different network would
-      // corrupt cursors and event schemas.
+  private async runConfigsFairly(
+    configs: IndexerContractConfig[],
+    fencingToken: number,
+  ): Promise<void> {
+    const eligible = configs.filter((config) => {
       if (
         config.networkPassphrase &&
         config.networkPassphrase !== this.networkPassphrase
@@ -752,19 +777,52 @@ export class SorobanEventWorker {
           `[SorobanWorker] Skipping config ${config.configKey} — network ` +
             `passphrase mismatch (config=${config.networkPassphrase}).`,
         );
-        continue;
+        return false;
       }
+      return true;
+    });
+    const count = Math.min(eligible.length, this.maxRequestsPerCycle);
+    if (count === 0) return;
 
-      try {
-        await this.runConfigPollCycle(config, fencingToken);
-      } catch (err) {
-        // A failure on one config must not stall the others.
-        logger.error(
-          `[SorobanWorker] Poll cycle failed for config ${config.configKey}:`,
-          err,
+    const start = this.nextConfigOffset % eligible.length;
+    const queue = Array.from({ length: count }, (_, index) =>
+      eligible[(start + index) % eligible.length]!,
+    );
+    this.nextConfigOffset = (start + count) % eligible.length;
+    const queuedAt = Date.now();
+    let next = 0;
+
+    const pollNext = async (): Promise<void> => {
+      while (next < queue.length) {
+        if (!this.leaseHeld || this.fencingToken !== fencingToken) {
+          logger.warn(
+            "[SorobanWorker] Aborting per-contract poll — indexer lease not held.",
+          );
+          return;
+        }
+
+        const config = queue[next++]!;
+        indexerConfigQueueLag.set(
+          { config_key: config.configKey },
+          Date.now() - queuedAt,
         );
+        try {
+          await this.runConfigPollCycle(config, fencingToken);
+        } catch (err) {
+          logger.error(
+            `[SorobanWorker] Poll cycle failed for config ${config.configKey}:`,
+            err,
+          );
+        }
       }
-    }
+    };
+
+    await Promise.all(
+      Array.from(
+        { length: Math.min(this.maxConcurrentConfigs, queue.length) },
+        () => pollNext(),
+      ),
+    );
   }
 
   /**
@@ -811,6 +869,20 @@ export class SorobanEventWorker {
     }
 
     const networkLedger = response.latestLedger ?? 0;
+    const leaseStillHeld =
+      response.latestLedger === undefined
+        ? await isLeaseHeld(this.ownerId, fencingToken)
+        : await updateIndexerConfigLatestLedger(
+            config.contractAddress,
+            config.networkPassphrase,
+            networkLedger,
+            this.ownerId,
+            fencingToken,
+          );
+    if (!leaseStillHeld) {
+      this.handleLeaseLoss('fenced config status update');
+      return;
+    }
     recordIndexerLag(Math.max(0, networkLedger - config.lastLedger));
 
     if (response.events.length === 0) {
@@ -827,6 +899,7 @@ export class SorobanEventWorker {
     let lastCursor: string | null = config.lastCursor;
     let lastLedger: number = config.lastLedger;
     let sawSuccess = false;
+    let pageIncomplete = false;
     const processedByLedger = new Map<
       number,
       Array<{ ledgerSequence: number; transactionHash: string; eventType: string }>
@@ -858,11 +931,8 @@ export class SorobanEventWorker {
       batch = [];
       batchStartedAt = Date.now();
 
-      const result = await this.persistEventBatch(
-        pending,
-        schemaVersionByEventId,
-        config.configId,
-      );
+      const result = await this.persistEventBatch(pending);
+      if (result.quarantined > 0) pageIncomplete = true;
       if (result.processed > 0) {
         sawSuccess = true;
         lastCursor = result.lastCursor ?? lastCursor;
@@ -878,6 +948,42 @@ export class SorobanEventWorker {
     for (const event of sortedEvents) {
       if (!event.inSuccessfulContractCall) continue;
 
+      const decodeStart = Date.now();
+      const eventType = event.topic[0] ? decodeSymbol(event.topic[0]) : "unknown";
+      recordIndexerDecodeLatency((Date.now() - decodeStart) / 1000);
+
+      try {
+        const persistStart = Date.now();
+        await this.processEvent(event);
+        recordIndexerPersistLatency((Date.now() - persistStart) / 1000);
+        this.eventsProcessed += 1;
+        this.recordOutcome(true);
+        sawSuccess = true;
+        const ledgerEvents = processedByLedger.get(event.ledger) ?? [];
+        ledgerEvents.push({
+          ledgerSequence: event.ledger,
+          transactionHash: event.txHash,
+          eventType,
+        });
+        processedByLedger.set(event.ledger, ledgerEvents);
+        lastCursor = event.id;
+        lastLedger = event.ledger;
+        indexerEventsProcessedTotal.inc({ eventType, result: "processed" });
+      } catch (err) {
+        pageIncomplete = true;
+        this.eventsFailed += 1;
+        this.lastErrorAt = new Date();
+        this.recordOutcome(false);
+        indexerEventsProcessedTotal.inc({ eventType, result: "quarantined" });
+        recordIndexerRetry("quarantine");
+        logger.error(
+          `[SorobanWorker] Failed to process event ${event.id} ` +
+            `(config ${config.configKey}):`,
+          err,
+        );
+        await quarantineEvent(event, err);
+      }
+
       batch.push(event);
 
       const elapsed = Date.now() - batchStartedAt;
@@ -889,6 +995,7 @@ export class SorobanEventWorker {
       }
     }
     await flush();
+    if (pageIncomplete) indexerIncompletePagesTotal.inc();
 
     for (const [, ledgerEvents] of processedByLedger) {
       recordIndexerEventsPerLedger(ledgerEvents.length);
@@ -936,11 +1043,13 @@ export class SorobanEventWorker {
     lastLedger: number,
     lastCursor: string | null,
   ): Promise<boolean> {
-    const held = await isLeaseHeld(this.ownerId, fencingToken);
-    if (!held) return false;
-
-    await advanceIndexerConfigCursor(configKey, lastLedger, lastCursor);
-    return true;
+    return advanceIndexerConfigCursor(
+      configKey,
+      lastLedger,
+      lastCursor,
+      this.ownerId,
+      fencingToken,
+    );
   }
 
   /**
@@ -1088,6 +1197,7 @@ export class SorobanEventWorker {
     let lastCursor: string | null = state.lastCursor;
     let lastLedger: number = state.lastLedger;
     let sawSuccess = false;
+    let pageIncomplete = false;
     // Successfully processed events grouped by ledger, for checkpointing.
     const processedByLedger = new Map<
       number,
@@ -1134,6 +1244,7 @@ export class SorobanEventWorker {
       batchStartedAt = Date.now();
 
       const result = await this.persistEventBatch(pending);
+      if (result.quarantined > 0) pageIncomplete = true;
       if (result.processed > 0) {
         sawSuccess = true;
         lastCursor = result.lastCursor ?? lastCursor;
@@ -1174,6 +1285,10 @@ export class SorobanEventWorker {
         lastLedger = event.ledger;
         indexerEventsProcessedTotal.inc({ eventType, result: "processed" });
       } catch (err) {
+        pageIncomplete = true;
+        this.eventsFailed += 1;
+        this.lastErrorAt = new Date();
+        this.recordOutcome(false);
         indexerEventsProcessedTotal.inc({ eventType, result: "quarantined" });
         recordIndexerRetry("quarantine");
         logger.error(
@@ -1199,6 +1314,7 @@ export class SorobanEventWorker {
       }
     }
     await flush();
+    if (pageIncomplete) indexerIncompletePagesTotal.inc();
 
     // Events per ledger for this batch (bounded: one observation per ledger).
     for (const [, ledgerEvents] of processedByLedger) {
@@ -1277,19 +1393,8 @@ export class SorobanEventWorker {
     lastLedger: number,
     lastCursor: string | null,
   ): Promise<boolean> {
-    const held = await isLeaseHeld(this.ownerId, fencingToken);
-    if (!held) return false;
-
-    await prisma.indexerState.upsert({
-      where: { id: INDEXER_STATE_ID },
-      create: {
-        id: INDEXER_STATE_ID,
-        lastLedger,
-        lastCursor,
-      },
-      update: { lastLedger, lastCursor },
-    });
-    return true;
+    const result = await writeCursorWithFence(fencingToken, lastLedger, lastCursor);
+    return result.written;
   }
 
   /**
@@ -1310,6 +1415,7 @@ export class SorobanEventWorker {
     configId?: string,
   ): Promise<{
     processed: number;
+    quarantined: number;
     lastCursor: string | null;
     lastLedger: number | null;
     processedEvents: Array<{
@@ -1328,6 +1434,7 @@ export class SorobanEventWorker {
     }> = [];
 
     let attempt = 0;
+    let quarantined = 0;
     let remaining = events;
     while (remaining.length > 0) {
       attempt += 1;
@@ -1400,6 +1507,10 @@ export class SorobanEventWorker {
                 result: "processed",
               });
             } catch (eventErr) {
+              quarantined += 1;
+              this.eventsFailed += 1;
+              this.lastErrorAt = new Date();
+              this.recordOutcome(false);
               indexerEventsProcessedTotal.inc({
                 eventType,
                 result: "quarantined",
@@ -1411,6 +1522,7 @@ export class SorobanEventWorker {
               await quarantineEvent(event, eventErr);
             }
           }
+          if (quarantined > 0) indexerIncompleteBatchesTotal.inc();
           break;
         }
         logger.warn(
@@ -1430,6 +1542,7 @@ export class SorobanEventWorker {
 
     return {
       processed: processedEvents.length,
+      quarantined,
       lastCursor,
       lastLedger,
       processedEvents,

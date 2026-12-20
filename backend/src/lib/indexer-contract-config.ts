@@ -298,7 +298,6 @@ export async function upsertConfig(
 ): Promise<ContractIndexingConfig> {
   validateContractConfig(config);
 
-  const configKey = computeConfigKey(config.contractAddress, config.networkPassphrase);
   const row = await prisma.indexerContractConfig.upsert({
     where: {
       contractAddress_networkPassphrase: {
@@ -412,8 +411,10 @@ export async function getOperatorStatus(
   });
 
   return rows.map((row) => {
-    const lastIndexedLedger = row.lastLedger;
-    const latestLedger: number | null = null;
+    const lastIndexedLedger =
+      typeof row.lastLedger === 'number' ? row.lastLedger : null;
+    const latestLedger =
+      typeof row.latestLedger === 'number' ? row.latestLedger : null;
     const lag =
       lastIndexedLedger !== null && latestLedger !== null
         ? Math.max(0, latestLedger - lastIndexedLedger)
