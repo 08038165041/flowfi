@@ -98,9 +98,20 @@ totals from the statement bytes and compares them to the manifest. It returns
 `{ ok: true, rowCount, totals }` on success, or `{ ok: false, mismatches }`
 listing each field that did not match (`digest`, `rowCount`, or `totals`).
 
+## Token metadata changes
+
+A statement's display and fiat columns are derived from token metadata observed
+at the export boundary. If decimals, issuer, verification status or provenance
+change after a period has been recorded, the period is flagged rather than
+silently rewritten. Base-unit totals and amounts remain unchanged. See
+[Historical token metadata semantics](./historical-token-metadata-semantics.md)
+for observation fields, flag codes and the operator resolution workflow.
+
 ## Compatibility notes
 
 - The manifest is additive: existing statement downloads remain valid, and
   consumers that ignore the manifest continue to work.
 - `version` allows future fields to be added without breaking existing
   consumers; consumers should ignore unknown fields within a known version.
+- Historical metadata flags are stored in separate additive tables; manifests
+  and statement rows keep their existing shape.
